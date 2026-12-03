@@ -1,5 +1,5 @@
 ﻿#define AppName "Leaf Markdown"
-#define AppVersion "2.0.0"
+#define AppVersion "2.0.1"
 #define AppExe "LeafMarkdown.exe"
 #define ProgId "LeafMarkdown.Markdown"
 

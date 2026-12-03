@@ -1210,13 +1210,23 @@
       '-',
       { label: 'Word wrap', key: 'Alt+Z', checked: settings.wrap, run: () => toggleSetting('wrap') },
       { label: 'Line numbers', checked: settings.lineNumbers, run: () => toggleSetting('lineNumbers') },
-      { label: 'Spell check', checked: settings.spell, run: () => toggleSetting('spell') },
+      {
+        label: `Spell check (${spellLanguage()})`, checked: settings.spell, run: () => toggleSetting('spell'),
+        title: "Uses Windows' spell checker, which checks in the Windows display language.",
+      },
       { label: 'Sync scrolling', checked: settings.sync, run: () => toggleSetting('sync') },
       '-',
       { label: 'Show in File Explorer', disabled: !state.doc?.path, run: () => post({ type: 'cmd', name: 'reveal', path: state.doc.path }) },
       { label: 'Keyboard shortcuts', icon: G.keyboard, key: 'F1', run: showShortcuts },
       { label: 'About Leaf Markdown', icon: G.info, run: showAbout },
     ], { anchor: ui.btnMore });
+  }
+
+  // The spell checker's language: WebView2 uses the Windows display language.
+  function spellLanguage() {
+    const tag = navigator.language || 'en';
+    try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(tag.split('-')[0]) || tag; }
+    catch { return tag; }
   }
 
   function toggleSetting(name) {

@@ -24,7 +24,7 @@ It opens `.md` files beautifully rendered, like a PDF reader for Markdown, and l
 - Three modes: **Read**, **Split** (editor and live preview side by side, with synced scrolling) and **Edit**
 - A real code editor ([CodeMirror 6](https://codemirror.net)): Markdown syntax colors, undo history, multiple cursors, find and replace with regular expressions, go to line
 - Toolbar and shortcuts for bold, italic, links, headings, lists, task lists, quotes, code and tables
-- Spell check with Windows' own spell checker, in your Windows language (code, URLs and links are skipped); right-click a word for suggestions
+- Spell check with Windows' own spell checker, in your Windows display language (the menu shows which one; code, URLs and links are skipped); right-click a word for suggestions
 - Paste a URL over selected text to turn it into a link
 - Lists continue on `Enter` and indent with `Tab`; `Tab` also moves between table cells, and `Alt+Shift+F` lines a table up
 - Paste or drop images: they are saved in an `assets` folder next to the document and linked for you
