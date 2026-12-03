@@ -1,0 +1,51 @@
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace LeafMarkdown;
+
+// A standalone .html copy of the rendered document: the same GitHub look (light or dark, following
+// the reader's system), highlighted code, and local images embedded so the file works anywhere.
+internal static partial class HtmlExport
+{
+    private const long MaxEmbeddedImage = 20L * 1024 * 1024;
+
+    // The page marks local images as src="leaf-local:<reference as written in the Markdown>".
+    [GeneratedRegex("src=\"leaf-local:([^\"]*)\"")]
+    private static partial Regex LocalImage();
+
+    public static string Build(string title, string bodyHtml, string? documentPath)
+    {
+        string body = LocalImage().Replace(bodyHtml, m =>
+        {
+            string reference = WebUtility.HtmlDecode(m.Groups[1].Value);
+            string? file = documentPath == null ? null : LocalFiles.Resolve(reference, documentPath);
+            string? mime = file == null ? null : LocalFiles.ImageMimeType(file);
+            try
+            {
+                if (mime != null && new FileInfo(file!).Length <= MaxEmbeddedImage)
+                    return "src=\"data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(file!)) + "\"";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return "src=\"" + WebUtility.HtmlEncode(reference) + "\"";
+        });
+
+        var sb = new StringBuilder(body.Length + 40_000);
+        sb.Append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+          .Append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+          .Append("<meta name=\"color-scheme\" content=\"light dark\">\n")
+          .Append("<meta name=\"generator\" content=\"Leaf Markdown\">\n")
+          .Append("<title>").Append(WebUtility.HtmlEncode(title)).Append("</title>\n<style>\n")
+          .Append(Asset("/github-markdown.css")).Append('\n')
+          .Append("@media (prefers-color-scheme: light) {\n").Append(Asset("/hl-light.css")).Append("\n}\n")
+          .Append("@media (prefers-color-scheme: dark) {\n").Append(Asset("/hl-dark.css")).Append("\n}\n")
+          .Append(Asset("/export.css")).Append('\n')
+          .Append("</style>\n</head>\n<body>\n<article class=\"markdown-body\">\n")
+          .Append(body)
+          .Append("\n</article>\n</body>\n</html>\n");
+        return sb.ToString();
+    }
+
+    private static string Asset(string path) =>
+        WebAssets.Get(path) is { } a ? Encoding.UTF8.GetString(a.Data) : "";
+}

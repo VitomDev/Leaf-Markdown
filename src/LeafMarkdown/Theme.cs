@@ -16,12 +16,25 @@ internal static class Theme
         return key?.GetValue("AppsUseLightTheme") is int light && light == 0;
     }
 
+    // The Windows accent color as #rrggbb, or null if it can't be read. The registry value is 0xAABBGGRR.
+    public static string? AccentColor()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM");
+            if (key?.GetValue("AccentColor") is int abgr)
+                return $"#{abgr & 0xFF:x2}{(abgr >> 8) & 0xFF:x2}{(abgr >> 16) & 0xFF:x2}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        return null;
+    }
+
     public static void Apply(Form form)
     {
         bool dark = IsDark();
         int value = dark ? 1 : 0;
         DwmSetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref value, sizeof(int));
-        // Same backgrounds as github-markdown-css, so there's no white flash before the page loads.
+        // Same backgrounds as the page, so there's no white flash before it loads.
         form.BackColor = dark ? Color.FromArgb(13, 17, 23) : Color.White;
     }
 }

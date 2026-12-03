@@ -4,3 +4,4 @@ dist/
 build/
 .vs/
 *.user
+scripts/codemirror/node_modules/

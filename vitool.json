@@ -1,11 +1,16 @@
 {
   "appId": "{92BAB738-C41A-4CE8-A2FF-CF8A9F70723D}",
   "name": "Leaf Markdown",
+  "tagline": "Read and edit Markdown with a live preview",
   "category": "Writing",
   "icon": "assets/logo.png",
   "screenshots": [
-    "assets/screenshots/screenshot-1.png"
+    "assets/screenshots/screenshot-1.png",
+    "assets/screenshots/screenshot-2.png"
   ],
   "installer": "Leaf*Setup*.exe",
-  "exe": "LeafMarkdown.exe"
+  "exe": "LeafMarkdown.exe",
+  "settings": [
+    "HKCU\\Software\\LeafMarkdown"
+  ]
 }

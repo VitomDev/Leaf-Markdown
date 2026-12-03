@@ -1,5 +1,5 @@
 ﻿#define AppName "Leaf Markdown"
-#define AppVersion "1.0.1"
+#define AppVersion "2.0.0"
 #define AppExe "LeafMarkdown.exe"
 #define ProgId "LeafMarkdown.Markdown"
 
@@ -58,10 +58,16 @@ Root: HKCU; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: str
 Root: HKCU; Subkey: "Software\Classes\.md"; ValueType: string; ValueData: "{#ProgId}"; Tasks: assoc; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.markdown"; ValueType: string; ValueData: "{#ProgId}"; Tasks: assoc; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\LeafMarkdown\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#AppName}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\LeafMarkdown\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Minimal Markdown viewer"
+Root: HKCU; Subkey: "Software\LeafMarkdown\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Markdown reader and editor"
 Root: HKCU; Subkey: "Software\LeafMarkdown\Capabilities\FileAssociations"; ValueType: string; ValueName: ".md"; ValueData: "{#ProgId}"
 Root: HKCU; Subkey: "Software\LeafMarkdown\Capabilities\FileAssociations"; ValueType: string; ValueName: ".markdown"; ValueData: "{#ProgId}"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "LeafMarkdown"; ValueData: "Software\LeafMarkdown\Capabilities"; Flags: uninsdeletevalue
+; The app's settings (window, view options, recent files) go away on uninstall.
+Root: HKCU; Subkey: "Software\LeafMarkdown"; Flags: uninsdeletekey dontcreatekey
+
+[UninstallDelete]
+; WebView2's cache and profile.
+Type: filesandordirs; Name: "{localappdata}\LeafMarkdown"
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent

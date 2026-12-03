@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Console test runner for Leaf's logic. It compiles the app's plain C# files (no WinForms,
+       no WebView2) straight into this exe, so the tests can reach internal types. Run by build.ps1. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>LeafMarkdown</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\src\LeafMarkdown\Attachments.cs" Link="App\Attachments.cs" />
+    <Compile Include="..\src\LeafMarkdown\DocumentFile.cs" Link="App\DocumentFile.cs" />
+    <Compile Include="..\src\LeafMarkdown\FolderListing.cs" Link="App\FolderListing.cs" />
+    <Compile Include="..\src\LeafMarkdown\HtmlExport.cs" Link="App\HtmlExport.cs" />
+    <Compile Include="..\src\LeafMarkdown\JsonMessage.cs" Link="App\JsonMessage.cs" />
+    <Compile Include="..\src\LeafMarkdown\LocalFiles.cs" Link="App\LocalFiles.cs" />
+    <Compile Include="..\src\LeafMarkdown\MarkdownRenderer.cs" Link="App\MarkdownRenderer.cs" />
+    <Compile Include="..\src\LeafMarkdown\Recovery.cs" Link="App\Recovery.cs" />
+    <Compile Include="..\src\LeafMarkdown\TableFormatter.cs" Link="App\TableFormatter.cs" />
+    <Compile Include="..\src\LeafMarkdown\WebAssets.cs" Link="App\WebAssets.cs" />
+    <EmbeddedResource Include="..\src\LeafMarkdown\Web\*.css" LogicalName="web/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Markdig" Version="1.4.1" />
+  </ItemGroup>
+
+</Project>

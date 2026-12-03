@@ -1,13 +1,14 @@
-using System.Text;
+using System.Globalization;
 using Markdig;
 using Markdig.Extensions.AutoIdentifiers;
+using Markdig.Renderers;
+using Markdig.Renderers.Html;
+using Markdig.Syntax;
 
 namespace LeafMarkdown;
 
 internal static class MarkdownRenderer
 {
-    private const long MaxFileSize = 64L * 1024 * 1024;
-
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
         .UseYamlFrontMatter()
         .UseEmphasisExtras()
@@ -19,37 +20,23 @@ internal static class MarkdownRenderer
         .UseFootnotes()
         .UseListExtras()
         .UseAlertBlocks()
+        // GitHub's :shortcode: emoji. Text smileys like :) stay as typed.
+        .UseEmojiAndSmiley(enableSmileys: false)
         .Build();
 
-    public static string ToHtml(string markdown) => Markdown.ToHtml(markdown, Pipeline);
-
-    // Shared read so editors can keep saving while the file is open. Encoding: BOM if present,
-    // else UTF-8, falling back to Windows-1252 for legacy files that aren't valid UTF-8.
-    public static string ReadText(string path)
+    // Every block carries data-line (its 0-based source line), which the page uses to keep the
+    // editor and the preview scrolled together and to map outline entries and task boxes to lines.
+    public static string ToHtml(string markdown)
     {
-        byte[] bytes;
-        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-        {
-            if (fs.Length > MaxFileSize)
-                throw new IOException("The file is too large to display.");
-            using var ms = new MemoryStream((int)fs.Length);
-            fs.CopyTo(ms);
-            bytes = ms.ToArray();
-        }
+        var document = Markdown.Parse(markdown, Pipeline);
+        foreach (var block in document.Descendants<Block>())
+            block.GetAttributes().AddProperty("data-line", block.Line.ToString(CultureInfo.InvariantCulture));
 
-        ReadOnlySpan<byte> span = bytes;
-        if (span.StartsWith(new byte[] { 0xEF, 0xBB, 0xBF })) return Encoding.UTF8.GetString(span[3..]);
-        if (span.StartsWith(new byte[] { 0xFF, 0xFE })) return Encoding.Unicode.GetString(span[2..]);
-        if (span.StartsWith(new byte[] { 0xFE, 0xFF })) return Encoding.BigEndianUnicode.GetString(span[2..]);
-
-        try
-        {
-            return new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(span);
-        }
-        catch (DecoderFallbackException)
-        {
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            return Encoding.GetEncoding(1252).GetString(span);
-        }
+        using var writer = new StringWriter(CultureInfo.InvariantCulture);
+        var renderer = new HtmlRenderer(writer);
+        Pipeline.Setup(renderer);
+        renderer.Render(document);
+        writer.Flush();
+        return writer.ToString();
     }
 }

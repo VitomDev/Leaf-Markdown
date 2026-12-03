@@ -4,12 +4,61 @@
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="/github-markdown.css">
-<link rel="stylesheet" href="/hl-light.css" media="(prefers-color-scheme: light)">
-<link rel="stylesheet" href="/hl-dark.css" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="/hl-light.css" media="print, (prefers-color-scheme: light)">
+<link rel="stylesheet" href="/hl-dark.css" media="screen and (prefers-color-scheme: dark)">
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/print.css" media="print">
 </head>
 <body>
-<article id="content" class="markdown-body"></article>
+<div id="lf-app" class="mode-read">
+  <header id="lf-bar">
+    <button id="lf-btn-side" class="lf-icon-btn" title="Sidebar (Ctrl+Shift+E)" aria-label="Sidebar"></button>
+    <div id="lf-title"><span id="lf-name"></span><span id="lf-dirty" title="Unsaved changes" hidden></span></div>
+    <div id="lf-tools" role="toolbar" aria-label="Formatting" hidden></div>
+    <div class="lf-spacer"></div>
+    <div id="lf-modes" role="radiogroup" aria-label="View">
+      <button data-mode="read" role="radio" title="Read (Ctrl+E)">Read</button>
+      <button data-mode="split" role="radio" title="Edit with preview (Ctrl+E)">Split</button>
+      <button data-mode="edit" role="radio" title="Edit only">Edit</button>
+    </div>
+    <button id="lf-btn-more" class="lf-icon-btn" title="Menu" aria-label="Menu" aria-haspopup="menu"></button>
+  </header>
+  <div id="lf-banner" role="alert" hidden></div>
+  <main id="lf-main">
+    <aside id="lf-side" hidden>
+      <div id="lf-side-tabs" role="tablist">
+        <button data-tab="files" role="tab">Files</button>
+        <button data-tab="outline" role="tab">Outline</button>
+      </div>
+      <div id="lf-files" role="tabpanel">
+        <div id="lf-files-head">
+          <span id="lf-root-name" title=""></span>
+          <button id="lf-btn-newfile" class="lf-icon-btn small" title="New file" aria-label="New file"></button>
+          <button id="lf-btn-newfolder" class="lf-icon-btn small" title="New folder" aria-label="New folder"></button>
+          <button id="lf-btn-openfolder" class="lf-icon-btn small" title="Open folder" aria-label="Open folder"></button>
+        </div>
+        <div id="lf-tree" role="tree"></div>
+      </div>
+      <nav id="lf-outline" role="tabpanel" hidden></nav>
+    </aside>
+    <div id="lf-side-resizer" class="lf-resizer" hidden></div>
+    <section id="lf-editor" hidden></section>
+    <div id="lf-split-resizer" class="lf-resizer" hidden></div>
+    <section id="lf-preview" tabindex="-1">
+      <div id="lf-start" hidden></div>
+      <article id="lf-content" class="markdown-body"></article>
+    </section>
+  </main>
+  <footer id="lf-status" hidden>
+    <span id="lf-words"></span>
+    <span class="lf-spacer"></span>
+    <span id="lf-pos"></span>
+    <button id="lf-encoding" title="Encoding"></button>
+    <button id="lf-eol" title="Line endings"></button>
+  </footer>
+</div>
+<div id="lf-toast" role="status" hidden></div>
+<div id="lf-dialog-layer" hidden><div id="lf-dialog" role="dialog" aria-modal="true"></div></div>
 <script src="/highlight.min.js"></script>
 <script src="/app.js"></script>
 </body>

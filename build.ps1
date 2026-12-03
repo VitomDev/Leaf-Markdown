@@ -1,11 +1,14 @@
-# Builds Leaf Markdown and its LeafSetup.exe installer.
+# Builds Leaf Markdown, runs its tests and builds the LeafSetup.exe installer.
 #
-#   .\build.ps1                 Build the app and the installer (dist\LeafSetup.exe).
+#   .\build.ps1                 Build the app, run the tests and build the installer (dist\LeafSetup.exe).
+#   .\build.ps1 -SkipTests      Don't run the tests.
 #   .\build.ps1 -SkipInstaller  Build the app only (build\app\LeafMarkdown.exe).
 #
-# Requirements: .NET 10 SDK and Inno Setup 6.
+# Requirements: .NET 10 SDK and Inno Setup 6. The editor's CodeMirror bundle is committed;
+# scripts\build-codemirror.ps1 rebuilds it (Node.js is needed only for that).
 
 param(
+    [switch]$SkipTests,
     [switch]$SkipInstaller
 )
 
@@ -13,6 +16,14 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $appBuild = Join-Path $root 'build\app'
 $dist = Join-Path $root 'dist'
+
+# --- Tests ----------------------------------------------------------------------
+
+if (-not $SkipTests) {
+    Write-Host 'Running tests'
+    dotnet run --project (Join-Path $root 'tests\LeafMarkdownTests.csproj') -c Release
+    if ($LASTEXITCODE) { throw 'Tests failed' }
+}
 
 # --- LeafMarkdown.exe (Release, win-x64, single file) ----------------------------
 

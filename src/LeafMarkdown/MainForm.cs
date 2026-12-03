@@ -1,28 +1,49 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 
 namespace LeafMarkdown;
 
+// The window hosts one WebView2 page (Web/index.html) that draws the whole UI: toolbar, sidebar,
+// editor and preview. This class owns everything outside the page: files on disk, Markdown
+// rendering, native dialogs and app-wide shortcuts. They talk through JSON web messages.
 internal sealed class MainForm : Form
 {
     // Not .local: Windows resolves that TLD over mDNS, which delays every page load by ~2 s.
     private const string Origin = "https://leaf-markdown.example";
     private const string AppName = "Leaf Markdown";
+    private const string MarkdownFilter =
+        "Markdown (*.md;*.markdown)|*.md;*.markdown;*.mdown;*.mkd;*.mkdn;*.mdwn;*.mdtxt;*.mdtext|All files (*.*)|*.*";
 
     private const string Csp =
         "default-src 'none'; " +
-        "script-src " + Origin + "/highlight.min.js " + Origin + "/app.js; " +
+        "script-src " + Origin + "/highlight.min.js " + Origin + "/app.js " + Origin + "/codemirror.min.js " + Origin + "/editor.js; " +
         "style-src " + Origin + " 'unsafe-inline'; " +
         "img-src " + Origin + " https: http: data:; " +
-        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+        "font-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
     private CoreWebView2Controller? _controller;
     private CoreWebView2? _web;
     private bool _pageReady;
 
+    // The document. _path is null for an untitled one; _hasDocument is false on the start screen.
     private string? _path;
+    private bool _hasDocument;
+    private TextFormat _format = TextFormat.Default;
+    private string? _diskText;   // last text read from or written to disk, line breaks normalized to \n
+    private string? _lastText;   // latest editor text the page sent, to restore it if the page restarts
+    private bool _dirty;
+    private bool _editing;
+    private bool _closeConfirmed;
+    private Action? _afterSave;
+    private string? _pendingPath;
+    private string? _lastExport;
+    private string? _draftKey;   // where this document's unsaved changes are kept (see Recovery)
+
     private FileSystemWatcher? _watcher;
     private readonly System.Windows.Forms.Timer _reloadTimer = new() { Interval = 150 };
     private int _reloadRetries;
@@ -31,17 +52,41 @@ internal sealed class MainForm : Form
     {
         Text = AppName;
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
-        StartPosition = FormStartPosition.CenterScreen;
         AllowDrop = true;
+        RestoreWindow();
 
-        float scale = DeviceDpi / 96f;
-        var work = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 900);
-        Size = new Size(Math.Min((int)(980 * scale), work.Width), Math.Min((int)(900 * scale), work.Height - 40));
-
-        _reloadTimer.Tick += (_, _) => { _reloadTimer.Stop(); SendDocument(reset: false); };
+        _reloadTimer.Tick += (_, _) => { _reloadTimer.Stop(); OnDiskChanged(); };
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
-        if (!string.IsNullOrWhiteSpace(path)) SetDocument(Path.GetFullPath(path));
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            try { _pendingPath = Path.GetFullPath(path); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
+        }
+    }
+
+    // ---- Window -------------------------------------------------------------------------------
+
+    private void RestoreWindow()
+    {
+        float scale = DeviceDpi / 96f;
+        var work = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 900);
+        Size = new Size(Math.Min((int)(1100 * scale), work.Width), Math.Min((int)(900 * scale), work.Height - 40));
+        StartPosition = FormStartPosition.CenterScreen;
+
+        if (AppSettings.Window is { } saved && saved.Bounds.Width >= 400 && saved.Bounds.Height >= 300 &&
+            Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(saved.Bounds)))
+        {
+            StartPosition = FormStartPosition.Manual;
+            Bounds = saved.Bounds;
+            if (saved.Maximized) WindowState = FormWindowState.Maximized;
+        }
+    }
+
+    private void SaveWindow()
+    {
+        var bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        AppSettings.Window = (bounds, WindowState == FormWindowState.Maximized);
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -71,6 +116,7 @@ internal sealed class MainForm : Form
     {
         base.OnActivated(e);
         _controller?.MoveFocus(CoreWebView2MoveFocusReason.Programmatic);
+        if (_pageReady) Post(new JsonMessage("focus"));
     }
 
     protected override void WndProc(ref Message m)
@@ -80,6 +126,7 @@ internal sealed class MainForm : Form
         if (m.Msg == WM_MOVE) _controller?.NotifyParentWindowPositionChanged();
     }
 
+    // Before the page loads, the form itself takes the drop.
     protected override void OnDragEnter(DragEventArgs e)
     {
         base.OnDragEnter(e);
@@ -90,6 +137,18 @@ internal sealed class MainForm : Form
     {
         base.OnDragDrop(e);
         if (e.Data?.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files) OpenFile(files[0]);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (_dirty && !_closeConfirmed)
+        {
+            e.Cancel = true;
+            BeginInvoke(() => RunAfterConfirm(() => { _closeConfirmed = true; Close(); }));
+            return;
+        }
+        SaveWindow();
+        base.OnFormClosing(e);
     }
 
     protected override void Dispose(bool disposing)
@@ -111,8 +170,17 @@ internal sealed class MainForm : Form
         {
             Theme.Apply(this);
             if (_controller != null) _controller.DefaultBackgroundColor = BackColor;
+            if (_pageReady) Post(new JsonMessage("accent").Str("value", Theme.AccentColor()));
         });
     }
+
+    private void UpdateTitle()
+    {
+        string name = !_hasDocument ? "" : _path == null ? "Untitled" : Path.GetFileName(_path);
+        Text = name.Length == 0 ? AppName : (_dirty ? "• " : "") + name + " - " + AppName;
+    }
+
+    // ---- WebView ------------------------------------------------------------------------------
 
     private async Task InitWebViewAsync()
     {
@@ -134,7 +202,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, "The viewer could not start:\n" + ex.Message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, "Leaf Markdown could not start:\n" + ex.Message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
             Close();
             return;
         }
@@ -158,7 +226,7 @@ internal sealed class MainForm : Form
         _web.NavigationStarting += OnNavigationStarting;
         _web.NewWindowRequested += (_, e) => e.Handled = true;
         _web.DownloadStarting += (_, e) => e.Cancel = true;
-        _web.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
+        _web.PermissionRequested += OnPermissionRequested;
         _web.WebMessageReceived += OnWebMessageReceived;
         _web.ContextMenuRequested += OnContextMenuRequested;
         _web.ProcessFailed += (_, _) => { _pageReady = false; _web?.Navigate(Origin + "/"); };
@@ -168,7 +236,16 @@ internal sealed class MainForm : Form
         _controller.MoveFocus(CoreWebView2MoveFocusReason.Programmatic);
     }
 
-    // Everything under Origin is served from here: the embedded viewer page, and /local?p=...
+    // Reading the clipboard is how pasted images reach the editor; everything else is denied.
+    private void OnPermissionRequested(object? sender, CoreWebView2PermissionRequestedEventArgs e)
+    {
+        bool ours = e.Uri.StartsWith(Origin + "/", StringComparison.Ordinal);
+        e.State = ours && e.PermissionKind == CoreWebView2PermissionKind.ClipboardRead
+            ? CoreWebView2PermissionState.Allow
+            : CoreWebView2PermissionState.Deny;
+    }
+
+    // Everything under Origin is served from here: the embedded page, and /local?p=...
     // for images referenced by the document (image files only).
     private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
     {
@@ -213,7 +290,7 @@ internal sealed class MainForm : Form
         return null;
     }
 
-    // Only the viewer page itself may load. A file dropped onto the WebView shows up here as a file: navigation.
+    // Only the page itself may load. A file dropped where the page doesn't take it shows up here as a file: navigation.
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
         if (e.Uri == Origin + "/") return;
@@ -222,46 +299,509 @@ internal sealed class MainForm : Form
             BeginInvoke(() => OpenFile(uri.LocalPath));
     }
 
+    private void OnContextMenuRequested(object? sender, CoreWebView2ContextMenuRequestedEventArgs e)
+    {
+        // "spellcheck" items are the spelling suggestions for a misspelled word in the editor.
+        string[] keep = ["spellcheck", "undo", "redo", "cut", "copy", "paste", "selectAll", "copyLinkLocation", "copyImage", "copyImageLocation"];
+        var items = e.MenuItems;
+        for (int i = items.Count - 1; i >= 0; i--)
+            if (!keep.Contains(items[i].Name)) items.RemoveAt(i);
+        // Drop separators left at the edges or doubled up.
+        for (int i = items.Count - 1; i >= 0; i--)
+        {
+            bool sep = items[i].Kind == CoreWebView2ContextMenuItemKind.Separator;
+            if (sep && (i == 0 || i == items.Count - 1 || items[i - 1].Kind == CoreWebView2ContextMenuItemKind.Separator)) items.RemoveAt(i);
+        }
+        if (items.Count == 0) e.Handled = true;
+    }
+
+    // App shortcuts are handled here, before the page or the browser sees them. Browser shortcuts
+    // the page uses itself (Ctrl+F in the editor, Ctrl+D, Ctrl+H) still reach the page, but the
+    // browser's own action for them is turned off.
+    private void OnAcceleratorKeyPressed(object? sender, CoreWebView2AcceleratorKeyPressedEventArgs e)
+    {
+        if (e.KeyEventKind is not (CoreWebView2KeyEventKind.KeyDown or CoreWebView2KeyEventKind.SystemKeyDown)) return;
+        var key = (Keys)e.VirtualKey;
+        bool ctrl = (ModifierKeys & Keys.Control) != 0;
+        bool shift = (ModifierKeys & Keys.Shift) != 0;
+        bool alt = (ModifierKeys & Keys.Alt) != 0;
+
+        Action? action = null;
+        string? command = null;
+        if (ctrl && !alt)
+        {
+            switch (key)
+            {
+                case Keys.O: if (shift) command = "toggleOutline"; else action = ShowOpenDialog; break;
+                case Keys.N: action = shift ? () => StartNewWindow(null) : NewDocument; break;
+                case Keys.S: action = () => RequestSave(shift); break;
+                case Keys.W when !shift: action = Close; break;
+                case Keys.R when !shift: action = () => ReloadFromDisk(ask: true); break;
+                case Keys.P when !shift: command = "print"; break;
+                case Keys.E: command = shift ? "toggleFiles" : "toggleEdit"; break;
+            }
+        }
+        else if (!ctrl && !alt && !shift)
+        {
+            if (key == Keys.F5) action = () => ReloadFromDisk(ask: true);
+            else if (key == Keys.F1) command = "shortcuts";
+        }
+
+        if (action != null || command != null)
+        {
+            e.Handled = true;
+            if (action != null) BeginInvoke(action);
+            else Post(new JsonMessage("command").Str("name", command));
+            return;
+        }
+
+        bool findKey = (ctrl && key is Keys.F or Keys.G or Keys.H) || key == Keys.F3;
+        if ((findKey && _editing) || (ctrl && key is Keys.D or Keys.H or Keys.J or Keys.T or Keys.U or Keys.L or Keys.K))
+            e.IsBrowserAcceleratorKeyEnabled = false;
+        else if (key is Keys.BrowserBack or Keys.BrowserForward or Keys.F7 || (alt && key is Keys.Left or Keys.Right))
+            e.Handled = true;
+    }
+
+    // ---- Page messages -----------------------------------------------------------------------
+
+    private void Post(JsonMessage message)
+    {
+        if (_pageReady && _web != null) _web.PostWebMessageAsJson(message.ToString());
+    }
+
+    private void Toast(string text, bool error = false) =>
+        Post(new JsonMessage("toast").Str("text", text).Bool("error", error));
+
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         if (!e.Source.StartsWith(Origin + "/", StringComparison.Ordinal)) return;
         try
         {
             using var json = JsonDocument.Parse(e.WebMessageAsJson);
-            var root = json.RootElement;
-            switch (root.GetProperty("type").GetString())
+            var m = json.RootElement;
+            switch (m.GetProperty("type").GetString())
             {
-                case "ready":
-                    _pageReady = true;
-                    SendDocument(reset: true);
-                    break;
-                case "link":
-                    HandleLink(root.GetProperty("href").GetString() ?? "");
-                    break;
+                case "ready": OnPageReady(); break;
+                case "link": HandleLink(Str(m, "href") ?? ""); break;
+                case "cmd": RunCommand(Str(m, "name") ?? "", Str(m, "path")); break;
+                case "open": OpenFile(Str(m, "path") ?? ""); break;
+                case "changed": OnTextChanged(Str(m, "text") ?? "", m.GetProperty("seq").GetInt64()); break;
+                case "dirty": SetDirtyFromPage(m.GetProperty("value").GetBoolean()); break;
+                case "backup": SaveDraft(Str(m, "text")); break;
+                case "draft": OnDraftAction(Str(m, "action") ?? "", Str(m, "key")); break;
+                case "mode": _editing = m.GetProperty("editing").GetBoolean(); break;
+                case "save": OnSave(Str(m, "text") ?? "", m.GetProperty("saveAs").GetBoolean(), m.GetProperty("gen").GetInt64()); break;
+                case "settings": AppSettings.UiJson = m.GetProperty("value").GetRawText(); break;
+                case "list": ListFolder(Str(m, "dir") ?? "", m.GetProperty("req").GetInt64()); break;
+                case "fs": FileOperation(Str(m, "op") ?? "", Str(m, "path") ?? "", Str(m, "name")); break;
+                case "pasteImage": PasteImage(Str(m, "mime") ?? "", Str(m, "data") ?? ""); break;
+                case "drop": OnDrop(e, Str(m, "target") == "editor"); break;
+                case "formatTable": FormatTable(m); break;
+                case "format": SetFormat(Str(m, "encoding"), Str(m, "eol")); break;
+                case "exportHtml": ExportHtml(Str(m, "body") ?? "", Str(m, "title") ?? ""); break;
             }
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { }
     }
 
-    private void OnContextMenuRequested(object? sender, CoreWebView2ContextMenuRequestedEventArgs e)
+    private static string? Str(JsonElement m, string name) =>
+        m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private void OnPageReady()
     {
-        string[] keep = ["copy", "selectAll", "copyLinkLocation", "copyImage", "copyImageLocation"];
-        var items = e.MenuItems;
-        for (int i = items.Count - 1; i >= 0; i--)
-            if (!keep.Contains(items[i].Name)) items.RemoveAt(i);
-        if (items.Count == 0) e.Handled = true;
+        _pageReady = true;
+        string version = Application.ProductVersion.Split('+')[0];
+        Post(new JsonMessage("init")
+            .Str("version", version)
+            .Str("accent", Theme.AccentColor())
+            .Raw("settings", AppSettings.UiJson));
+        SendRecent();
+
+        if (_pendingPath != null)
+        {
+            string p = _pendingPath;
+            _pendingPath = null;
+            LoadFile(p);
+        }
+        else if (_hasDocument)
+        {
+            // The page restarted (its process crashed): put back what was on screen, edits included.
+            SendDocument(_lastText ?? _diskText ?? "", reset: false);
+            if (_dirty) Post(new JsonMessage("dirty").Bool("value", true));
+        }
+        else
+        {
+            Post(new JsonMessage("empty"));
+            SendDrafts();
+        }
     }
 
-    private void OnAcceleratorKeyPressed(object? sender, CoreWebView2AcceleratorKeyPressedEventArgs e)
+    private void RunCommand(string name, string? path)
     {
-        if (e.KeyEventKind != CoreWebView2KeyEventKind.KeyDown) return;
-        var key = (Keys)e.VirtualKey;
-        bool ctrl = (ModifierKeys & Keys.Control) != 0;
+        switch (name)
+        {
+            case "open": ShowOpenDialog(); break;
+            case "openFolder": ShowFolderDialog(); break;
+            case "new": NewDocument(); break;
+            case "newWindow": StartNewWindow(path); break;
+            case "save": RequestSave(false); break;
+            case "saveAs": RequestSave(true); break;
+            case "reload": ReloadFromDisk(ask: false); break;
+            case "print": _web?.ShowPrintUI(CoreWebView2PrintDialogKind.Browser); break;
+            case "exportPdf": _ = ExportPdfAsync(); break;
+            case "insertImage": InsertImageFromDialog(); break;
+            case "reveal": Reveal(path ?? _path); break;
+            case "openExport": if (_lastExport != null && path == _lastExport) ShellOpen(_lastExport); break;
+            case "clearRecent": AppSettings.ClearRecent(); SendRecent(); break;
+            case "close": Close(); break;
+        }
+    }
 
-        if (ctrl && key == Keys.O) { e.Handled = true; BeginInvoke(ShowOpenDialog); }
-        else if (key == Keys.F5 || (ctrl && key == Keys.R)) { e.Handled = true; BeginInvoke(() => SendDocument(reset: false)); }
-        else if (ctrl && key is Keys.S or Keys.N or Keys.T or Keys.U or Keys.J or Keys.H or Keys.D) e.Handled = true;
-        else if (key == Keys.BrowserBack || key == Keys.BrowserForward) e.Handled = true;
+    // ---- Documents ---------------------------------------------------------------------------
+
+    private static string Normalize(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n');
+
+    // Runs action now, or after asking what to do with unsaved changes: Save runs it once the
+    // save succeeds, Don't save drops the changes, Cancel does nothing.
+    private void RunAfterConfirm(Action action)
+    {
+        if (!_dirty) { action(); return; }
+
+        string name = _path == null ? "Untitled" : Path.GetFileName(_path);
+        var save = new TaskDialogButton("Save");
+        var discard = new TaskDialogButton("Don't save");
+        var page = new TaskDialogPage
+        {
+            Caption = AppName,
+            Heading = $"Save changes to {name}?",
+            Text = "Your changes will be lost if you don't save them.",
+            Buttons = { save, discard, TaskDialogButton.Cancel },
+            DefaultButton = save,
+            Icon = TaskDialogIcon.Warning,
+        };
+        var result = TaskDialog.ShowDialog(this, page);
+        if (result == save)
+        {
+            _afterSave = action;
+            RequestSave(false);
+        }
+        else if (result == discard)
+        {
+            _dirty = false;
+            DropDraft();
+            action();
+        }
+    }
+
+    private void OpenFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string full;
+        try { full = Path.GetFullPath(path); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return; }
+
+        if (Directory.Exists(full))
+        {
+            Post(new JsonMessage("folder").Str("path", full));
+            return;
+        }
+        if (_hasDocument && _path != null && string.Equals(full, _path, StringComparison.OrdinalIgnoreCase) && !_dirty)
+        {
+            Post(new JsonMessage("revealed"));
+            return;
+        }
+        RunAfterConfirm(() => LoadFile(full));
+    }
+
+    // restoreDraft: the user picked this file's unsaved changes on the start screen.
+    private void LoadFile(string path, bool restoreDraft = false)
+    {
+        LoadedText loaded;
+        try
+        {
+            loaded = DocumentFile.Read(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (ex is FileNotFoundException or DirectoryNotFoundException) { AppSettings.RemoveRecent(path); SendRecent(); }
+            string reason = ex is FileNotFoundException or DirectoryNotFoundException ? "The file does not exist."
+                : ex is UnauthorizedAccessException ? "You don't have permission to read the file." : ex.Message;
+            Post(new JsonMessage("error").Str("name", Path.GetFileName(path)).Str("message", reason));
+            return;
+        }
+
+        _path = path;
+        _hasDocument = true;
+        _format = loaded.Format;
+        _diskText = Normalize(loaded.Text);
+        _lastText = null;
+        _dirty = false;
+        _draftKey = Recovery.KeyFor(path);
+        _reloadRetries = 0;
+        Watch(path);
+        UpdateTitle();
+        AppSettings.AddRecent(path);
+        SendRecent();
+        SendDocument(loaded.Text, reset: true);
+        OfferDraft(restoreDraft);
+    }
+
+    private void NewDocument() => RunAfterConfirm(() =>
+    {
+        _path = null;
+        _hasDocument = true;
+        _format = TextFormat.Default;
+        _diskText = "";
+        _lastText = null;
+        _dirty = false;
+        _draftKey = Recovery.NewUntitledKey();
+        Unwatch();
+        UpdateTitle();
+        SendDocument("", reset: true);
+    });
+
+    private void SendDocument(string text, bool reset)
+    {
+        Post(new JsonMessage("doc")
+            .Str("path", _path)
+            .Str("name", _path == null ? "Untitled" : Path.GetFileName(_path))
+            .Str("dir", _path == null ? null : Path.GetDirectoryName(_path))
+            .Str("text", text)
+            .Str("html", MarkdownRenderer.ToHtml(text))
+            .Str("encoding", _format.EncodingName)
+            .Str("eol", _format.NewLineName)
+            .Bool("reset", reset));
+    }
+
+    private void SendRecent() =>
+        Post(new JsonMessage("recent").Array("items", AppSettings.RecentFiles, (w, p) =>
+        {
+            w.WriteStartObject();
+            w.WriteString("path", p);
+            w.WriteString("name", Path.GetFileName(p));
+            w.WriteString("dir", Path.GetDirectoryName(p));
+            w.WriteEndObject();
+        }));
+
+    private void OnTextChanged(string text, long seq)
+    {
+        _lastText = text;
+        Post(new JsonMessage("render").Str("html", MarkdownRenderer.ToHtml(text)).Num("seq", seq));
+    }
+
+    private void ReloadFromDisk(bool ask)
+    {
+        if (_path == null) return;
+        if (ask && _dirty)
+        {
+            var reload = new TaskDialogButton("Reload");
+            var page = new TaskDialogPage
+            {
+                Caption = AppName,
+                Heading = $"Reload {Path.GetFileName(_path)}?",
+                Text = "Your unsaved changes will be lost.",
+                Buttons = { reload, TaskDialogButton.Cancel },
+                DefaultButton = TaskDialogButton.Cancel,
+                Icon = TaskDialogIcon.Warning,
+            };
+            if (TaskDialog.ShowDialog(this, page) != reload) return;
+        }
+
+        try
+        {
+            var loaded = DocumentFile.Read(_path);
+            _format = loaded.Format;
+            _diskText = Normalize(loaded.Text);
+            _lastText = null;
+            _dirty = false;
+            DropDraft();
+            UpdateTitle();
+            SendDocument(loaded.Text, reset: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Toast("Could not reload: " + ex.Message, error: true);
+        }
+    }
+
+    // ---- Unsaved changes recovery ----------------------------------------------------------
+    // While the document is dirty the page sends its text every few seconds ("backup"); the copy is
+    // dropped as soon as the changes are saved or thrown away. What a window that didn't close
+    // normally left behind is offered back when its file is opened again, or on the start screen.
+
+    private void SetDirtyFromPage(bool dirty)
+    {
+        if (_dirty && !dirty) DropDraft();
+        _dirty = dirty;
+        UpdateTitle();
+    }
+
+    private void SaveDraft(string? text)
+    {
+        if (!_hasDocument || !_dirty || _draftKey == null || text == null) return;
+        try { Recovery.Default.Save(_draftKey, _path, text); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private void DropDraft()
+    {
+        if (_draftKey != null) Recovery.Default.Delete(_draftKey);
+    }
+
+    private void OfferDraft(bool restore)
+    {
+        if (_draftKey == null || Recovery.Default.Find(_draftKey) is not { } draft) return;
+        if (_path != null && Normalize(draft.Text) == _diskText) { DropDraft(); return; }
+        Post(new JsonMessage("recovered")
+            .Str("key", draft.Key)
+            .Str("text", draft.Text)
+            .Str("time", DraftTime(draft.Time))
+            .Bool("restore", restore));
+    }
+
+    private void SendDrafts() =>
+        Post(new JsonMessage("drafts").Array("items", Recovery.Default.List().Where(d => d.Key != _draftKey).Take(8), (w, d) =>
+        {
+            w.WriteStartObject();
+            w.WriteString("key", d.Key);
+            w.WriteString("name", d.Path == null ? "Untitled" : Path.GetFileName(d.Path));
+            if (d.Path != null) w.WriteString("path", d.Path);
+            w.WriteString("time", DraftTime(d.Time));
+            w.WriteString("preview", DraftPreview(d.Text));
+            w.WriteEndObject();
+        }));
+
+    private static string DraftTime(DateTime utc)
+    {
+        var local = utc.ToLocalTime();
+        string day = local.Date == DateTime.Today ? "today" : local.Date == DateTime.Today.AddDays(-1) ? "yesterday"
+            : local.ToString("MMM d", CultureInfo.InvariantCulture);
+        return day + " at " + local.ToString("HH:mm", CultureInfo.InvariantCulture);
+    }
+
+    private static string DraftPreview(string text)
+    {
+        foreach (string line in text.Split('\n'))
+        {
+            string t = line.Trim().TrimStart('#', '>', '-', '*', ' ');
+            if (t.Length > 0) return t.Length > 90 ? t[..90] + "…" : t;
+        }
+        return "(empty)";
+    }
+
+    private void OnDraftAction(string action, string? key)
+    {
+        if (!Recovery.IsKey(key)) return;
+        if (action == "discard")
+        {
+            Recovery.Default.Delete(key!);
+            if (!_hasDocument) SendDrafts();
+        }
+        else if (action == "restore")
+        {
+            RestoreDraft(key!);
+        }
+    }
+
+    private void RestoreDraft(string key)
+    {
+        if (Recovery.Default.Find(key) is not { } draft) { SendDrafts(); return; }
+        RunAfterConfirm(() =>
+        {
+            if (draft.Path != null && File.Exists(draft.Path)) { LoadFile(draft.Path, restoreDraft: true); return; }
+            // An untitled document, or one whose file is gone: it comes back as a new document.
+            _path = null;
+            _hasDocument = true;
+            _format = TextFormat.Default;
+            _diskText = "";
+            _lastText = null;
+            _dirty = false;
+            _draftKey = key;
+            Unwatch();
+            UpdateTitle();
+            SendDocument("", reset: true);
+            OfferDraft(restore: true);
+        });
+    }
+
+    // Saving: the host asks the page for its text ("command" save), the page answers with "save".
+    private void RequestSave(bool saveAs)
+    {
+        if (!_hasDocument) { _afterSave = null; return; }
+        Post(new JsonMessage("command").Str("name", saveAs ? "saveAs" : "save"));
+    }
+
+    private void OnSave(string text, bool saveAs, long gen)
+    {
+        string? target = _path;
+        if (saveAs || target == null)
+        {
+            target = AskSavePath(".md", MarkdownFilter);
+            if (target == null) { _afterSave = null; return; }
+        }
+
+        try
+        {
+            _format = DocumentFile.Write(target, text, _format);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _afterSave = null;
+            string reason = ex is UnauthorizedAccessException ? "You don't have permission to write to this location." : ex.Message;
+            MessageBox.Show(this, $"Could not save {Path.GetFileName(target)}.\n\n{reason}", AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        bool moved = !string.Equals(target, _path, StringComparison.OrdinalIgnoreCase);
+        _diskText = Normalize(text);
+        _lastText = text;
+        _dirty = false;
+        DropDraft();
+        if (moved)
+        {
+            _path = target;
+            _draftKey = Recovery.KeyFor(target);
+            DropDraft();
+            Watch(target);
+        }
+        UpdateTitle();
+        AppSettings.AddRecent(target);
+        SendRecent();
+        Post(new JsonMessage("saved")
+            .Num("gen", gen)
+            .Str("path", _path)
+            .Str("name", Path.GetFileName(_path))
+            .Str("dir", Path.GetDirectoryName(_path))
+            .Str("encoding", _format.EncodingName)
+            .Str("eol", _format.NewLineName)
+            .Bool("moved", moved));
+
+        var after = _afterSave;
+        _afterSave = null;
+        after?.Invoke();
+    }
+
+    private void SetFormat(string? encoding, string? eol)
+    {
+        var kind = TextFormat.ParseEncoding(encoding) ?? _format.Encoding;
+        string newLine = eol == "LF" ? "\n" : eol == "CRLF" ? "\r\n" : _format.NewLine;
+        _format = new TextFormat(kind, newLine);
+    }
+
+    private string? AskSavePath(string extension, string filter, string? suggestedName = null)
+    {
+        string baseName = _path == null ? "Untitled" : Path.GetFileNameWithoutExtension(_path);
+        using var dlg = new SaveFileDialog
+        {
+            Title = extension == ".md" ? "Save Markdown" : "Export",
+            Filter = filter,
+            DefaultExt = extension.TrimStart('.'),
+            AddExtension = true,
+            OverwritePrompt = true,
+            FileName = suggestedName ?? (_path != null && extension == ".md" ? Path.GetFileName(_path) : baseName + extension),
+            InitialDirectory = _path != null ? Path.GetDirectoryName(_path) : null,
+        };
+        return dlg.ShowDialog(this) == DialogResult.OK ? dlg.FileName : null;
     }
 
     private void ShowOpenDialog()
@@ -269,33 +809,35 @@ internal sealed class MainForm : Form
         using var dlg = new OpenFileDialog
         {
             Title = "Open Markdown",
-            Filter = "Markdown (*.md;*.markdown;*.mdown;*.mkd)|*.md;*.markdown;*.mdown;*.mkd;*.mkdn;*.mdwn;*.mdtxt;*.mdtext|All files (*.*)|*.*",
+            Filter = MarkdownFilter,
             InitialDirectory = _path != null ? Path.GetDirectoryName(_path) : null,
         };
         if (dlg.ShowDialog(this) == DialogResult.OK) OpenFile(dlg.FileName);
     }
 
-    private void OpenFile(string path)
+    private void ShowFolderDialog()
     {
-        SetDocument(Path.GetFullPath(path));
-        SendDocument(reset: true);
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Open folder",
+            UseDescriptionForTitle = true,
+            InitialDirectory = _path != null ? Path.GetDirectoryName(_path) ?? "" : "",
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK) Post(new JsonMessage("folder").Str("path", dlg.SelectedPath));
     }
 
-    private void SetDocument(string path)
+    private static void StartNewWindow(string? path)
     {
-        _path = path;
-        Text = Path.GetFileName(path) + " - " + AppName;
-        Watch(path);
+        var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
+        if (!string.IsNullOrEmpty(path) && File.Exists(path)) psi.ArgumentList.Add(path);
+        try { Process.Start(psi); } catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception) { }
     }
 
     private void HandleLink(string href)
     {
-        if (href == "leaf:open") { ShowOpenDialog(); return; }
-
         if (Uri.TryCreate(href, UriKind.Absolute, out var uri) && !uri.IsFile)
         {
-            if (uri.Scheme is "http" or "https" or "mailto")
-                Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            if (uri.Scheme is "http" or "https" or "mailto") ShellOpen(uri.AbsoluteUri);
             return;
         }
 
@@ -304,46 +846,24 @@ internal sealed class MainForm : Form
         if (target != null && LocalFiles.IsMarkdown(target) && File.Exists(target)) OpenFile(target);
     }
 
-    private void SendDocument(bool reset)
+    private static void ShellOpen(string target)
     {
-        if (!_pageReady || _web == null) return;
-
-        string html;
-        if (_path == null)
-        {
-            html = "<div class=\"empty\"><p>Drop a Markdown file here<br>or <a href=\"leaf:open\">open one</a> with <kbd>Ctrl</kbd>+<kbd>O</kbd></p></div>";
-        }
-        else
-        {
-            try
-            {
-                html = MarkdownRenderer.ToHtml(MarkdownRenderer.ReadText(_path));
-                _reloadRetries = 0;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                if (!reset)
-                {
-                    // An external editor may still be writing or replacing the file; keep the old content and retry.
-                    if (++_reloadRetries <= 10) _reloadTimer.Start();
-                    return;
-                }
-                string reason = ex is FileNotFoundException or DirectoryNotFoundException
-                    ? "The file does not exist."
-                    : ex is UnauthorizedAccessException ? "You don't have permission to read the file." : ex.Message;
-                html = "<div class=\"empty\"><p class=\"error\">Could not open <b>" + WebUtility.HtmlEncode(Path.GetFileName(_path)) +
-                       "</b><br>" + WebUtility.HtmlEncode(reason) + "</p></div>";
-            }
-        }
-
-        string message = "{\"reset\":" + (reset ? "true" : "false") + ",\"html\":" + JsonSerializer.Serialize(html) + "}";
-        _web.PostWebMessageAsString(message);
+        try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); }
+        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception) { }
     }
+
+    private static void Reveal(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || !(File.Exists(path) || Directory.Exists(path))) return;
+        try { Process.Start("explorer.exe", $"/select,\"{path}\""); }
+        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception) { }
+    }
+
+    // ---- Watching the file -------------------------------------------------------------------
 
     private void Watch(string path)
     {
-        _watcher?.Dispose();
-        _watcher = null;
+        Unwatch();
         try
         {
             var w = new FileSystemWatcher(Path.GetDirectoryName(path)!, Path.GetFileName(path))
@@ -360,10 +880,324 @@ internal sealed class MainForm : Form
         catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException) { }
     }
 
+    private void Unwatch()
+    {
+        _watcher?.Dispose();
+        _watcher = null;
+        _reloadTimer.Stop();
+    }
+
     private void ScheduleReload()
     {
         _reloadRetries = 0;
         _reloadTimer.Stop();
         _reloadTimer.Start();
+    }
+
+    // Another program changed the file. Without local edits the new text simply replaces the old
+    // (keeping the scroll position); with local edits the page asks which version to keep.
+    private void OnDiskChanged()
+    {
+        if (_path == null) return;
+        LoadedText loaded;
+        try
+        {
+            loaded = DocumentFile.Read(_path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // It may still be being written or replaced: keep what's shown and retry.
+            if (++_reloadRetries <= 10) _reloadTimer.Start();
+            return;
+        }
+
+        string text = Normalize(loaded.Text);
+        if (text == _diskText) return; // our own save, or a write that changed nothing
+        if (_dirty)
+        {
+            Post(new JsonMessage("conflict"));
+            return;
+        }
+        _diskText = text;
+        _lastText = null;
+        _format = loaded.Format;
+        SendDocument(loaded.Text, reset: false);
+    }
+
+    // ---- Folder tree -------------------------------------------------------------------------
+
+    private void ListFolder(string dir, long req)
+    {
+        var message = new JsonMessage("list").Str("dir", dir).Num("req", req);
+        try
+        {
+            var entries = FolderListing.List(dir);
+            message.Array("entries", entries, (w, entry) =>
+            {
+                w.WriteStartObject();
+                w.WriteString("name", entry.Name);
+                w.WriteString("path", entry.Path);
+                w.WriteBoolean("dir", entry.IsDirectory);
+                w.WriteEndObject();
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
+        {
+            message.Str("error", ex is DirectoryNotFoundException ? "This folder no longer exists." : ex.Message);
+        }
+        Post(message);
+    }
+
+    private void FileOperation(string op, string path, string? name)
+    {
+        try
+        {
+            switch (op)
+            {
+                case "newFile":
+                case "newFolder":
+                {
+                    string clean = ValidName(name);
+                    if (op == "newFile" && !LocalFiles.IsMarkdown(clean)) clean += ".md";
+                    string target = Path.Combine(path, clean);
+                    if (File.Exists(target) || Directory.Exists(target)) { Toast($"\"{clean}\" already exists.", error: true); return; }
+                    if (op == "newFolder") Directory.CreateDirectory(target);
+                    else File.WriteAllBytes(target, []);
+                    Post(new JsonMessage("fsDone").Str("dir", path).Str("path", target));
+                    if (op == "newFile") RunAfterConfirm(() => { LoadFile(target); Post(new JsonMessage("command").Str("name", "edit")); });
+                    break;
+                }
+                case "rename":
+                {
+                    string clean = ValidName(name);
+                    string parent = Path.GetDirectoryName(path)!;
+                    string target = Path.Combine(parent, clean);
+                    if (string.Equals(target, path, StringComparison.Ordinal)) return;
+                    bool isDir = Directory.Exists(path);
+                    if (!string.Equals(target, path, StringComparison.OrdinalIgnoreCase) && (File.Exists(target) || Directory.Exists(target)))
+                    {
+                        Toast($"\"{clean}\" already exists.", error: true);
+                        return;
+                    }
+                    if (isDir) Directory.Move(path, target);
+                    else File.Move(path, target);
+
+                    // Follow the open document if it was renamed or is inside a renamed folder.
+                    if (_path != null)
+                    {
+                        string? moved = null;
+                        if (string.Equals(_path, path, StringComparison.OrdinalIgnoreCase)) moved = target;
+                        else if (isDir && _path.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                            moved = target + _path[path.Length..];
+                        if (moved != null)
+                        {
+                            _path = moved;
+                            Watch(moved);
+                            UpdateTitle();
+                            AppSettings.AddRecent(moved);
+                            SendRecent();
+                            Post(new JsonMessage("moved").Str("path", _path).Str("name", Path.GetFileName(_path)).Str("dir", Path.GetDirectoryName(_path)));
+                        }
+                    }
+                    Post(new JsonMessage("fsDone").Str("dir", parent).Str("path", target).Str("from", path));
+                    break;
+                }
+                case "delete":
+                {
+                    bool isDir = Directory.Exists(path);
+                    var delete = new TaskDialogButton("Move to Recycle Bin");
+                    var page = new TaskDialogPage
+                    {
+                        Caption = AppName,
+                        Heading = $"Delete \"{Path.GetFileName(path)}\"?",
+                        Text = isDir ? "The folder and everything in it will be moved to the Recycle Bin." : "The file will be moved to the Recycle Bin.",
+                        Buttons = { delete, TaskDialogButton.Cancel },
+                        DefaultButton = TaskDialogButton.Cancel,
+                        Icon = TaskDialogIcon.Warning,
+                    };
+                    if (TaskDialog.ShowDialog(this, page) != delete) return;
+                    if (!RecycleBin.Send(Handle, path)) { Toast("Could not delete it.", error: true); return; }
+
+                    // The open document stays open, now as unsaved changes, so nothing is lost by accident.
+                    if (_path != null && (string.Equals(_path, path, StringComparison.OrdinalIgnoreCase) ||
+                        (isDir && _path.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))))
+                    {
+                        _diskText = null;
+                        Post(new JsonMessage("deleted"));
+                    }
+                    Post(new JsonMessage("fsDone").Str("dir", Path.GetDirectoryName(path)).Str("from", path));
+                    break;
+                }
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            Toast(ex.Message, error: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Toast(ex is UnauthorizedAccessException ? "You don't have permission to do that here." : ex.Message, error: true);
+        }
+    }
+
+    private static string ValidName(string? name)
+    {
+        string clean = (name ?? "").Trim().TrimEnd('.');
+        if (clean.Length == 0 || clean is "." or ".." || clean.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new ArgumentException("That name isn't valid. Names can't contain \\ / : * ? \" < > |");
+        return clean;
+    }
+
+    // ---- Images and drops --------------------------------------------------------------------
+
+    private void PasteImage(string mime, string base64)
+    {
+        if (_path == null) { Toast("Save the document first, so pasted images have a folder to go in."); return; }
+        if (!Attachments.IsPastableImage(mime) || base64.Length > Attachments.MaxImageBytes * 4 / 3 + 4) return;
+        try
+        {
+            byte[] data = Convert.FromBase64String(base64);
+            Post(new JsonMessage("insert").Str("text", Attachments.SavePasted(_path, data, mime, DateTime.Now)));
+        }
+        catch (FormatException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Toast("Could not save the image: " + ex.Message, error: true);
+        }
+    }
+
+    private void OnDrop(CoreWebView2WebMessageReceivedEventArgs e, bool intoEditor)
+    {
+        var files = new List<string>();
+        if (e.AdditionalObjects != null)
+            foreach (var obj in e.AdditionalObjects)
+                if (obj is CoreWebView2File f && !string.IsNullOrEmpty(f.Path)) files.Add(f.Path);
+        if (files.Count == 0) return;
+
+        // A Markdown file opens; a folder becomes the sidebar's folder; other files are linked
+        // in the document when they're dropped into the editor.
+        string? markdown = files.FirstOrDefault(LocalFiles.IsMarkdown);
+        if (markdown != null && (!intoEditor || files.Count == 1)) { BeginInvoke(() => OpenFile(markdown)); return; }
+        if (files.Count == 1 && Directory.Exists(files[0])) { Post(new JsonMessage("folder").Str("path", files[0])); return; }
+        if (!intoEditor) return;
+        if (_path == null) { Toast("Save the document first, so dropped files can be linked from it."); return; }
+
+        var sb = new StringBuilder();
+        foreach (var file in files)
+        {
+            if (!File.Exists(file)) continue;
+            try
+            {
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(Attachments.ForDroppedFile(_path, file));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Toast("Could not copy " + Path.GetFileName(file) + ": " + ex.Message, error: true);
+            }
+        }
+        if (sb.Length > 0) Post(new JsonMessage("insert").Str("text", sb.ToString()));
+    }
+
+    private void InsertImageFromDialog()
+    {
+        if (_path == null) { Toast("Save the document first, so images can be linked from it."); return; }
+        using var dlg = new OpenFileDialog
+        {
+            Title = "Insert image",
+            Filter = "Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.avif;*.ico|All files (*.*)|*.*",
+            Multiselect = true,
+            InitialDirectory = Path.GetDirectoryName(_path),
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            string text = string.Join("\n", dlg.FileNames.Select(f => Attachments.ForDroppedFile(_path, f)));
+            Post(new JsonMessage("insert").Str("text", text));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Toast("Could not insert the image: " + ex.Message, error: true);
+        }
+    }
+
+    private void FormatTable(JsonElement m)
+    {
+        var lines = m.GetProperty("lines").EnumerateArray().Select(l => l.GetString() ?? "").ToList();
+        string? formatted = TableFormatter.Format(lines);
+        if (formatted == null) { Toast("Put the cursor in a table to format it."); return; }
+        Post(new JsonMessage("replaceLines")
+            .Num("from", m.GetProperty("from").GetInt64())
+            .Num("to", m.GetProperty("to").GetInt64())
+            .Str("text", formatted));
+    }
+
+    // ---- Export ------------------------------------------------------------------------------
+
+    private async Task ExportPdfAsync()
+    {
+        if (_web == null || !_hasDocument) return;
+        string? target = AskSavePath(".pdf", "PDF (*.pdf)|*.pdf");
+        if (target == null) return;
+
+        var settings = _web.Environment.CreatePrintSettings();
+        settings.ShouldPrintBackgrounds = true;
+        settings.ShouldPrintHeaderAndFooter = false;
+        settings.MarginTop = settings.MarginBottom = 0.6;
+        settings.MarginLeft = settings.MarginRight = 0.6;
+        bool ok;
+        try { ok = await _web.PrintToPdfAsync(target, settings); }
+        catch (Exception ex) when (ex is COMException or IOException or UnauthorizedAccessException) { ok = false; }
+        ExportDone(target, ok);
+    }
+
+    private void ExportHtml(string body, string title)
+    {
+        string? target = AskSavePath(".html", "Web page (*.html)|*.html");
+        if (target == null) return;
+        bool ok = true;
+        try { File.WriteAllText(target, HtmlExport.Build(title, body, _path), new UTF8Encoding(false)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ok = false; }
+        ExportDone(target, ok);
+    }
+
+    private void ExportDone(string target, bool ok)
+    {
+        if (!ok) { Toast("Could not export to " + Path.GetFileName(target) + ".", error: true); return; }
+        _lastExport = target;
+        Post(new JsonMessage("exported").Str("path", target).Str("name", Path.GetFileName(target)));
+    }
+}
+
+internal static class RecycleBin
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHFILEOPSTRUCT
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public string pFrom;
+        public string? pTo;
+        public ushort fFlags;
+        public int fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public string? lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+
+    public static bool Send(IntPtr owner, string path)
+    {
+        const uint FO_DELETE = 3;
+        const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40;
+        var op = new SHFILEOPSTRUCT
+        {
+            hwnd = owner,
+            wFunc = FO_DELETE,
+            pFrom = path + "\0\0",
+            fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT,
+        };
+        return SHFileOperation(ref op) == 0 && op.fAnyOperationsAborted == 0;
     }
 }

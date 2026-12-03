@@ -1,25 +1,316 @@
-html, body { margin: 0; padding: 0; }
-body { background: #ffffff; }
-@media (prefers-color-scheme: dark) { body { background: #0d1117; } }
+/* Leaf's UI around the rendered document. Every UI id and class starts with lf- so it can't clash
+   with the ids Markdig gives headings. */
+
+:root {
+  --sys-accent: #0078d4;
+  --accent: var(--sys-accent);
+  --bg: #ffffff;
+  --bg-2: #f6f8fa;
+  --bg-hover: rgba(0, 0, 0, .055);
+  --bg-press: rgba(0, 0, 0, .09);
+  --fg: #1f2328;
+  --fg-2: #59636e;
+  --fg-3: #818b98;
+  --border: #d1d9e0;
+  --border-2: #e6eaef;
+  --sel: color-mix(in srgb, var(--accent) 22%, transparent);
+  --menu-bg: #ffffff;
+  --thumb: rgba(0, 0, 0, .22);
+  --thumb-hover: rgba(0, 0, 0, .38);
+  --shadow: 0 8px 28px rgba(0, 0, 0, .16), 0 1px 3px rgba(0, 0, 0, .08);
+  --danger: #d1242f;
+  --warn-bg: #fff8c5;
+  --warn-border: #d4a72c66;
+  --icons: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  --ui-font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --mono: Consolas, "Cascadia Mono", "Courier New", monospace;
+  --side-w: 248px;
+  --split-a: 1;
+  --split-b: 1;
+  --cm-fg: #24292f;
+  --cm-heading: #0550ae;
+  --cm-link: var(--accent);
+  --cm-url: #6e7781;
+  --cm-code: #953800;
+  --cm-string: #0a3069;
+  --cm-mark: #8c959f;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: color-mix(in srgb, var(--sys-accent) 62%, white);
+    --bg: #0d1117;
+    --bg-2: #151b23;
+    --bg-hover: rgba(255, 255, 255, .07);
+    --bg-press: rgba(255, 255, 255, .11);
+    --fg: #f0f6fc;
+    --fg-2: #9198a1;
+    --fg-3: #6e7681;
+    --border: #3d444d;
+    --border-2: #262c35;
+    --menu-bg: #1c2128;
+    --thumb: rgba(255, 255, 255, .2);
+    --thumb-hover: rgba(255, 255, 255, .34);
+    --shadow: 0 8px 28px rgba(0, 0, 0, .5), 0 1px 3px rgba(0, 0, 0, .4);
+    --danger: #f85149;
+    --warn-bg: #bb800926;
+    --warn-border: #bb800966;
+    --cm-fg: #c9d1d9;
+    --cm-heading: #79c0ff;
+    --cm-url: #8b949e;
+    --cm-code: #ffa657;
+    --cm-string: #a5d6ff;
+    --cm-mark: #6e7681;
+  }
+}
+
+html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--bg); }
+body { font: 13px/1.4 var(--ui-font); color: var(--fg); }
+button { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+
+/* Thin Windows 11 style scrollbars: no arrows, a rounded thumb that widens on hover. */
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-button { display: none; }
+::-webkit-scrollbar-thumb { border: 4px solid transparent; border-radius: 6px; background: var(--thumb) padding-box; min-height: 32px; }
+::-webkit-scrollbar-thumb:hover { border-width: 3px; background-color: var(--thumb-hover); }
+
+#lf-app { display: flex; flex-direction: column; height: 100vh; }
+.lf-spacer { flex: 1; }
+
+/* ---- Top bar ---------------------------------------------------------------------------- */
+
+#lf-bar {
+  display: flex; align-items: center; gap: 4px;
+  height: 40px; padding: 0 6px; flex: none;
+  border-bottom: 1px solid var(--border-2);
+  user-select: none;
+}
+#lf-title { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0 6px; color: var(--fg-2); }
+#lf-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 32vw; }
+#lf-dirty { width: 8px; height: 8px; border-radius: 50%; background: var(--fg-2); flex: none; }
+
+.lf-icon-btn, #lf-tools button {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 32px; height: 32px; padding: 0 6px; border: 0; border-radius: 5px;
+  background: transparent; cursor: default;
+}
+.lf-icon-btn.small { min-width: 26px; height: 26px; padding: 0 4px; }
+.lf-icon-btn:hover, #lf-tools button:hover { background: var(--bg-hover); }
+.lf-icon-btn:active, #lf-tools button:active { background: var(--bg-press); }
+.lf-icon-btn.on { background: var(--bg-press); }
+.lf-glyph { font-family: var(--icons); font-size: 16px; line-height: 1; font-style: normal; }
+.small .lf-glyph { font-size: 14px; }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+#lf-tools { display: flex; align-items: center; gap: 1px; margin-left: 4px; overflow: hidden; }
+#lf-tools .lf-sep { width: 1px; height: 18px; margin: 0 5px; background: var(--border); flex: none; }
+#lf-tools button { min-width: 30px; height: 30px; color: var(--fg-2); }
+#lf-tools button:hover { color: var(--fg); }
+#lf-tools .lf-t { font-size: 14px; }
+#lf-tools svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+
+#lf-modes {
+  display: inline-flex; padding: 2px; gap: 2px; border-radius: 7px;
+  background: var(--bg-2); border: 1px solid var(--border-2);
+}
+#lf-modes button {
+  height: 26px; padding: 0 12px; border: 0; border-radius: 5px; background: transparent; color: var(--fg-2);
+}
+#lf-modes button:hover { color: var(--fg); background: var(--bg-hover); }
+#lf-modes button:disabled { opacity: .4; background: transparent; }
+#lf-modes button[aria-checked="true"] {
+  background: var(--bg); color: var(--fg); box-shadow: 0 1px 2px rgba(0, 0, 0, .12), 0 0 0 1px var(--border-2);
+}
+@media (prefers-color-scheme: dark) { #lf-modes button[aria-checked="true"] { background: #2a313c; } }
+
+/* ---- Banner ----------------------------------------------------------------------------- */
+
+#lf-banner {
+  display: flex; align-items: center; gap: 10px; flex: none;
+  padding: 7px 12px; background: var(--warn-bg); border-bottom: 1px solid var(--warn-border);
+}
+#lf-banner .lf-spacer { flex: 1; }
+.lf-btn {
+  height: 28px; padding: 0 12px; border-radius: 5px; border: 1px solid var(--border);
+  background: var(--bg); cursor: default;
+}
+.lf-btn:hover { background: var(--bg-2); }
+.lf-btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+@media (prefers-color-scheme: dark) { .lf-btn.primary { color: #0d1117; } }
+.lf-btn.primary:hover { filter: brightness(1.08); }
+
+/* ---- Main area -------------------------------------------------------------------------- */
+
+#lf-main { display: flex; flex: 1; min-height: 0; }
+
+#lf-side {
+  display: flex; flex-direction: column; flex: none; width: var(--side-w); min-width: 160px; max-width: 60vw;
+  background: var(--bg-2); user-select: none;
+}
+#lf-side-tabs { display: flex; gap: 2px; padding: 6px 8px 4px; flex: none; }
+#lf-side-tabs button {
+  flex: 1; height: 28px; border: 0; border-radius: 5px; background: transparent; color: var(--fg-2);
+}
+#lf-side-tabs button:hover { background: var(--bg-hover); color: var(--fg); }
+#lf-side-tabs button[aria-selected="true"] { background: var(--bg-press); color: var(--fg); font-weight: 600; }
+
+#lf-files { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#lf-files-head { display: flex; align-items: center; gap: 2px; padding: 2px 6px 4px 12px; flex: none; }
+#lf-root-name {
+  flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--fg-2);
+}
+#lf-tree, #lf-outline { flex: 1; min-height: 0; overflow: auto; padding: 0 6px 12px; }
+#lf-outline { padding-top: 4px; }
+
+.lf-row {
+  display: flex; align-items: center; gap: 4px; height: 26px; padding-right: 8px; border-radius: 5px;
+  white-space: nowrap; cursor: default; color: var(--fg);
+}
+.lf-row:hover { background: var(--bg-hover); }
+.lf-row.current { background: var(--bg-press); font-weight: 600; }
+.lf-row.current::before { content: ""; position: absolute; }
+.lf-row .lf-chev { width: 16px; flex: none; font-family: var(--icons); font-size: 9px; color: var(--fg-2); text-align: center; }
+.lf-row .lf-ico { width: 16px; flex: none; font-family: var(--icons); font-size: 14px; color: var(--fg-2); text-align: center; }
+.lf-row .lf-label { overflow: hidden; text-overflow: ellipsis; }
+.lf-row input {
+  flex: 1; min-width: 0; height: 22px; padding: 0 4px; font: inherit; color: var(--fg);
+  background: var(--bg); border: 1px solid var(--accent); border-radius: 3px; outline: none;
+}
+.lf-tree-note { padding: 6px 10px; color: var(--fg-3); }
+.lf-tree-note.error { color: var(--danger); }
+
+.lf-ol-item {
+  display: block; padding: 3px 8px; border-radius: 5px; color: var(--fg-2); text-decoration: none;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default;
+}
+.lf-ol-item:hover { background: var(--bg-hover); color: var(--fg); }
+.lf-ol-item.active { color: var(--fg); background: var(--bg-press); }
+.lf-ol-item.l1 { color: var(--fg); font-weight: 600; }
+
+.lf-resizer { flex: none; width: 5px; margin: 0 -2px; position: relative; z-index: 2; cursor: col-resize; }
+.lf-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 1px; background: var(--border-2); }
+.lf-resizer:hover::after, .lf-resizer.dragging::after { background: var(--accent); width: 2px; left: 1.5px; }
+
+/* Editor and preview share the space left by the sidebar in the --split proportion. */
+#lf-editor { flex: var(--split-a) 1 0; min-width: 0; display: flex; flex-direction: column; }
+.mode-edit #lf-editor { flex: 1 1 0; }
+#lf-preview { flex: var(--split-b) 1 0; min-width: 0; overflow: auto; outline: none; contain: strict; position: relative; }
+.mode-read #lf-preview { flex: 1 1 0; }
+.mode-edit #lf-preview { display: none; }
+.mode-read #lf-editor, .mode-read #lf-split-resizer { display: none; }
+
+/* ---- Rendered document ------------------------------------------------------------------ */
 
 .markdown-body {
-  box-sizing: border-box;
-  max-width: 900px;
-  margin: 0 auto;
-  padding: 40px 48px 80px;
-  font-size: 16px;
+  box-sizing: border-box; max-width: 900px; margin: 0 auto; padding: 40px 48px 80px; font-size: 16px;
+  /* Fixed-position elements from the document stay inside it instead of covering the UI. */
+  contain: layout paint;
 }
+.mode-split .markdown-body { padding: 28px 36px 80px; }
 @media (max-width: 700px) { .markdown-body { padding: 20px 18px 60px; } }
-
 .markdown-body pre code.hljs { background: transparent; padding: 0; }
 .markdown-body img { background: transparent; }
 .markdown-body .markdown-alert-title svg { fill: currentColor; margin-right: 8px; }
+.editing .markdown-body .task-list-item input { cursor: pointer; }
+.lf-flash { animation: lf-flash 1.2s ease-out; }
+@keyframes lf-flash { from { background: var(--sel); } to { background: transparent; } }
 
-.empty {
+.lf-empty {
   display: flex; align-items: center; justify-content: center;
-  min-height: 70vh; text-align: center; color: #59636e;
+  min-height: 70vh; text-align: center; color: var(--fg-2);
 }
-@media (prefers-color-scheme: dark) { .empty { color: #9198a1; } }
-.empty a { cursor: pointer; }
-.error { color: #d1242f; }
-@media (prefers-color-scheme: dark) { .error { color: #f85149; } }
+.lf-error { color: var(--danger); }
+
+/* ---- Start screen ----------------------------------------------------------------------- */
+
+#lf-start {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px;
+  min-height: 100%; padding: 40px 24px; box-sizing: border-box; color: var(--fg-2); user-select: none;
+}
+#lf-start h1 { margin: 0; font: 600 26px/1.2 "Segoe UI Variable Display", var(--ui-font); color: var(--fg); }
+#lf-start .lf-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+#lf-start .lf-actions .lf-btn { height: 34px; display: inline-flex; align-items: center; gap: 8px; }
+#lf-start .lf-recent { width: min(520px, 100%); }
+#lf-start .lf-recent h2 { margin: 0 0 6px 10px; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+#lf-start .lf-recent-item {
+  display: flex; flex-direction: column; padding: 6px 10px; border-radius: 6px; cursor: default;
+}
+#lf-start .lf-recent-item:hover { background: var(--bg-hover); }
+#lf-start .lf-recent-item b { font-weight: 600; color: var(--fg); }
+#lf-start .lf-recent-item span { font-size: 12px; color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#lf-start .lf-draft { flex-direction: row; align-items: center; gap: 8px; }
+#lf-start .lf-draft-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+#lf-start .lf-draft .lf-icon-btn { opacity: 0; }
+#lf-start .lf-draft:hover .lf-icon-btn, #lf-start .lf-draft:focus-within .lf-icon-btn { opacity: 1; }
+#lf-start .lf-hint { font-size: 12px; color: var(--fg-3); }
+kbd {
+  font: 11px var(--ui-font); padding: 1px 5px; border: 1px solid var(--border); border-bottom-width: 2px;
+  border-radius: 4px; background: var(--bg-2); color: var(--fg-2);
+}
+
+/* ---- Status bar ------------------------------------------------------------------------- */
+
+#lf-status {
+  display: flex; align-items: center; gap: 2px; height: 26px; padding: 0 8px; flex: none;
+  border-top: 1px solid var(--border-2); color: var(--fg-2); font-size: 12px; user-select: none;
+}
+#lf-status > span { padding: 0 6px; }
+#lf-status button { height: 22px; padding: 0 7px; border: 0; border-radius: 4px; background: transparent; color: inherit; }
+#lf-status button:hover { background: var(--bg-hover); color: var(--fg); }
+
+/* ---- Menus, toast, dialog --------------------------------------------------------------- */
+
+.lf-menu {
+  position: fixed; z-index: 50; min-width: 220px; max-width: 420px; padding: 4px;
+  background: var(--menu-bg); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow);
+  user-select: none; animation: lf-pop .12s ease-out;
+}
+@keyframes lf-pop { from { opacity: 0; transform: translateY(-4px); } }
+.lf-menu button {
+  display: flex; align-items: center; gap: 10px; width: 100%; height: 30px; padding: 0 10px;
+  border: 0; border-radius: 4px; background: transparent; text-align: left; cursor: default;
+}
+.lf-menu button:hover, .lf-menu button:focus-visible { background: var(--bg-hover); outline: none; }
+.lf-menu button:disabled { color: var(--fg-3); background: transparent; }
+.lf-menu .lf-mi-icon { width: 16px; font-family: var(--icons); font-size: 14px; text-align: center; color: var(--fg-2); flex: none; }
+.lf-menu .lf-mi-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lf-menu .lf-mi-key { color: var(--fg-3); font-size: 12px; white-space: nowrap; }
+.lf-menu .lf-mi-sub { font-family: var(--icons); font-size: 9px; color: var(--fg-2); }
+.lf-menu hr { margin: 4px 6px; border: 0; border-top: 1px solid var(--border-2); }
+.lf-menu .lf-mi-note { padding: 6px 10px; color: var(--fg-3); }
+
+#lf-toast {
+  position: fixed; z-index: 60; left: 50%; bottom: 40px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 12px; max-width: min(640px, 90vw);
+  padding: 9px 14px; border-radius: 8px; background: var(--menu-bg); border: 1px solid var(--border);
+  box-shadow: var(--shadow); animation: lf-pop .15s ease-out;
+}
+#lf-toast.error { border-color: var(--danger); }
+#lf-toast button { border: 0; background: transparent; color: var(--accent); font-weight: 600; padding: 2px 4px; cursor: default; }
+
+#lf-dialog-layer {
+  position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, .32);
+}
+#lf-dialog {
+  width: min(560px, calc(100vw - 48px)); max-height: calc(100vh - 80px); overflow: auto; box-sizing: border-box;
+  padding: 22px 24px 18px; border-radius: 10px; background: var(--menu-bg); border: 1px solid var(--border);
+  box-shadow: var(--shadow); animation: lf-pop .15s ease-out;
+}
+#lf-dialog h2 { margin: 0 0 4px; font: 600 20px/1.3 "Segoe UI Variable Display", var(--ui-font); }
+#lf-dialog p { margin: 8px 0; line-height: 1.5; color: var(--fg-2); }
+#lf-dialog .lf-free { padding: 10px 12px; border-radius: 6px; background: var(--bg-2); color: var(--fg); }
+#lf-dialog a { color: var(--accent); }
+#lf-dialog table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+#lf-dialog td { padding: 4px 0; vertical-align: top; color: var(--fg-2); }
+#lf-dialog td:first-child { width: 46%; white-space: nowrap; color: var(--fg); }
+#lf-dialog h3 { margin: 16px 0 2px; font-size: 13px; color: var(--fg); }
+#lf-dialog .lf-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+
+/* ---- Editor (CodeMirror) ---------------------------------------------------------------- */
+
+#lf-editor .cm-editor { flex: 1; min-height: 0; }
+#lf-editor .cm-editor.cm-focused { outline: none; }

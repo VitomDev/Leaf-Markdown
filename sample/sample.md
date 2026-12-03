@@ -22,7 +22,7 @@ Text with **bold**, *italic*, ***both***, ~~strikethrough~~ and `inline code`. U
 
 - [x] Render Markdown
 - [x] Dark mode
-- [ ] Edit files (never)
+- [x] Edit files
 
 ## Table
 

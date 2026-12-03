@@ -42,7 +42,7 @@ internal static class FileAssociation
         using (var caps = Registry.CurrentUser.CreateSubKey(CapabilitiesKey))
         {
             caps.SetValue("ApplicationName", "Leaf Markdown");
-            caps.SetValue("ApplicationDescription", "Minimal Markdown viewer");
+            caps.SetValue("ApplicationDescription", "Markdown reader and editor");
             using var assoc = caps.CreateSubKey("FileAssociations");
             foreach (var ext in Extensions) assoc.SetValue(ext, ProgId);
         }
@@ -69,7 +69,8 @@ internal static class FileAssociation
         classes.DeleteSubKeyTree(@"Applications\LeafMarkdown.exe", false);
         foreach (var ext in Extensions)
             using (var owp = classes.OpenSubKey(ext + @"\OpenWithProgids", true)) owp?.DeleteValue(ProgId, false);
-        Registry.CurrentUser.DeleteSubKeyTree(@"Software\LeafMarkdown", false);
+        // Only the registration: the user's settings in Software\LeafMarkdown\Settings stay.
+        Registry.CurrentUser.DeleteSubKeyTree(CapabilitiesKey, false);
         using (var reg = Registry.CurrentUser.OpenSubKey(@"Software\RegisteredApplications", true)) reg?.DeleteValue("LeafMarkdown", false);
         File.Delete(ShortcutPath);
 
@@ -92,7 +93,7 @@ internal static class FileAssociation
             link.TargetPath = exe;
             link.WorkingDirectory = Path.GetDirectoryName(exe);
             link.IconLocation = exe + ",0";
-            link.Description = "Minimal Markdown viewer";
+            link.Description = "Markdown reader and editor";
             link.Save();
         }
         catch { }
