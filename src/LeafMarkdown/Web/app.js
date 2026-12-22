@@ -150,7 +150,9 @@
           el.setAttribute('data-lf-id', attr.value);
           el.setAttribute('id', 'doc-' + attr.value);
         } else if (URL_ATTRS.has(name) && !SAFE_URL.test(attr.value.trim())) {
-          if (/^([a-z]:[\\/]|file:)/i.test(attr.value.trim())) continue;
+          // Paths on this PC, which the host checks: only where it gets to see them.
+          if (/^([a-z]:[\\/]|file:)/i.test(attr.value.trim()) &&
+              (el.tagName === 'IMG' && name === 'src' || el.tagName === 'A' && name === 'href')) continue;
           el.removeAttribute(attr.name);
         }
       }

@@ -355,8 +355,16 @@ Test("HTML export forbids scripts and drops network image paths", () =>
     Check(csp > 0 && csp < html.IndexOf("<title>") && csp < html.IndexOf("<style>"), "policy comes first");
     Check(html.Contains("script-src 'none'; object-src 'none'"), "scripts and plug-ins forbidden");
     Check(!html.Contains("evil"), html[^300..]);
+    Check(html.Contains("img-src data: https: http:;"), "no images from disk");
     Check(HtmlExport.Build("t", "<img src=\"leaf-local:a.png\">", null).Contains("src=\"a.png\""), "untitled documents keep relative references");
 });
+
+Test("HTML export allows images from disk when one is too big to embed", () => InTempDir(dir =>
+{
+    using (var fs = new FileStream(Path.Combine(dir, "big.png"), FileMode.Create)) fs.SetLength(21L * 1024 * 1024);
+    string html = HtmlExport.Build("t", "<img src=\"leaf-local:big.png\">", Path.Combine(dir, "doc.md"));
+    Check(html.Contains("img-src 'self' data:") && html.Contains("src=\"big.png\""), "linked");
+}));
 
 // ---------- Messages to the page ----------
 

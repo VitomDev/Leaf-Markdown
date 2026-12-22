@@ -11,10 +11,11 @@ internal static partial class HtmlExport
     private const long MaxEmbeddedImage = 20L * 1024 * 1024;
 
     // The body is already sanitized; this makes the browser refuse scripts and plug-ins even if
-    // something slipped through. 'self' is for local images that aren't embedded.
-    private const string Csp =
+    // something slipped through. Images from disk ('self') are allowed only when the document has one
+    // too big to embed, because for a local page that also covers other computers' shared folders.
+    private static string Csp(bool localImages) =>
         "default-src 'none'; script-src 'none'; object-src 'none'; style-src 'unsafe-inline'; " +
-        "img-src 'self' data: https: http:; base-uri 'none'; form-action 'none'";
+        "img-src " + (localImages ? "'self' " : "") + "data: https: http:; base-uri 'none'; form-action 'none'";
 
     // The page marks local images as src="leaf-local:<reference as written in the Markdown>".
     [GeneratedRegex("src=\"leaf-local:([^\"]*)\"")]
@@ -22,6 +23,7 @@ internal static partial class HtmlExport
 
     public static string Build(string title, string bodyHtml, string? documentPath)
     {
+        bool localImages = false;
         string body = LocalImage().Replace(bodyHtml, m =>
         {
             string reference = LocalFiles.Clean(WebUtility.HtmlDecode(m.Groups[1].Value));
@@ -31,7 +33,8 @@ internal static partial class HtmlExport
             string? mime = documentPath == null ? null : LocalFiles.ImageMimeType(file);
             try
             {
-                if (mime != null && new FileInfo(file).Length <= MaxEmbeddedImage)
+                if (mime != null && new FileInfo(file).Length > MaxEmbeddedImage) localImages = true;
+                else if (mime != null)
                     return "src=\"data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(file)) + "\"";
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -40,7 +43,7 @@ internal static partial class HtmlExport
 
         var sb = new StringBuilder(body.Length + 40_000);
         sb.Append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-          .Append("<meta http-equiv=\"Content-Security-Policy\" content=\"").Append(Csp).Append("\">\n")
+          .Append("<meta http-equiv=\"Content-Security-Policy\" content=\"").Append(Csp(localImages)).Append("\">\n")
           .Append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
           .Append("<meta name=\"color-scheme\" content=\"light dark\">\n")
           .Append("<meta name=\"generator\" content=\"Leaf Markdown\">\n")
