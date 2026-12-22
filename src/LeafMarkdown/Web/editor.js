@@ -575,10 +575,12 @@
         view.focus();
       },
 
-      // Replaces lines from..to (1-based, inclusive), keeping the cursor on the same line.
-      replaceLines(from, to, text) {
+      // Replaces lines from..to (1-based, inclusive), keeping the cursor on the same line. Returns
+      // false, changing nothing, if they're no longer the ones in expected.
+      replaceLines(from, to, text, expected) {
         const { doc } = view.state;
-        if (from < 1 || to > doc.lines || from > to) return;
+        if (from < 1 || to > doc.lines || to - from + 1 !== expected.length) return false;
+        if (expected.some((line, i) => doc.line(from + i).text !== line)) return false;
         const start = doc.line(from).from, end = doc.line(to).to;
         const head = view.state.selection.main.head;
         const line = doc.lineAt(head);
@@ -586,6 +588,7 @@
         const n = Math.min(line.number, view.state.doc.lines);
         const l = view.state.doc.line(n);
         view.dispatch({ selection: { anchor: Math.min(l.from + (head - line.from), l.to) } });
+        return true;
       },
 
       // The table around the cursor: its first and last line (1-based) and their text.

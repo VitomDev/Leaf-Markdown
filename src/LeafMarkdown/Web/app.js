@@ -998,10 +998,12 @@
     state.editor.run(name);
   }
 
+  let tableSent = null;
   function formatTable() {
     if (!state.editor) return;
     const t = state.editor.tableAtCursor();
     if (!t) { toast('Put the cursor in a table to format it.'); return; }
+    tableSent = t;
     post({ type: 'formatTable', from: t.from, to: t.to, lines: t.lines });
   }
 
@@ -1639,7 +1641,9 @@
         if (state.editor && state.mode !== 'read') state.editor.insert(msg.text);
         break;
       case 'replaceLines':
-        if (state.editor) state.editor.replaceLines(msg.from, msg.to, msg.text);
+        if (!state.editor || !tableSent || msg.doc !== state.docId) break;
+        if (!state.editor.replaceLines(msg.from, msg.to, msg.text, tableSent.lines)) toast('The table changed before it could be formatted. Try again.');
+        tableSent = null;
         break;
       case 'folder':
         settings.root = msg.path;

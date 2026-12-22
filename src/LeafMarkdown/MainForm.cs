@@ -1221,6 +1221,7 @@ internal sealed class MainForm : Form
         string? formatted = TableFormatter.Format(lines);
         if (formatted == null) { Toast("Put the cursor in a table to format it."); return; }
         Post(new JsonMessage("replaceLines")
+            .Num("doc", _docId)
             .Num("from", m.GetProperty("from").GetInt64())
             .Num("to", m.GetProperty("to").GetInt64())
             .Str("text", formatted));
