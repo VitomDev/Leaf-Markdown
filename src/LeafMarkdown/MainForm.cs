@@ -1016,7 +1016,9 @@ internal sealed class MainForm : Form
                         Icon = TaskDialogIcon.Warning,
                     };
                     if (TaskDialog.ShowDialog(this, page) != delete) return;
-                    if (!RecycleBin.Send(Handle, path)) { Toast("Could not delete it.", error: true); return; }
+                    bool deleted = RecycleBin.Send(Handle, path, out bool cancelled);
+                    if (cancelled) { Post(new JsonMessage("fsDone").Str("dir", Path.GetDirectoryName(path))); return; }
+                    if (!deleted) { Toast("Could not delete it.", error: true); return; }
 
                     // The open document stays open, now as unsaved changes, so nothing is lost by accident.
                     if (_path != null && (string.Equals(_path, path, StringComparison.OrdinalIgnoreCase) ||
@@ -1187,17 +1189,22 @@ internal static class RecycleBin
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
 
-    public static bool Send(IntPtr owner, string path)
+    // Windows still asks when the item can't go to the Recycle Bin (network drives, items too big for
+    // it) and would be deleted for good; answering No there sets cancelled.
+    public static bool Send(IntPtr owner, string path, out bool cancelled)
     {
         const uint FO_DELETE = 3;
-        const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40;
+        const int ERROR_CANCELLED = 1223;
+        const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_WANTNUKEWARNING = 0x4000;
         var op = new SHFILEOPSTRUCT
         {
             hwnd = owner,
             wFunc = FO_DELETE,
             pFrom = path + "\0\0",
-            fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT,
+            fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING,
         };
-        return SHFileOperation(ref op) == 0 && op.fAnyOperationsAborted == 0;
+        int result = SHFileOperation(ref op);
+        cancelled = op.fAnyOperationsAborted != 0 || result == ERROR_CANCELLED;
+        return result == 0 && !cancelled;
     }
 }
