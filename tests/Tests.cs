@@ -336,6 +336,16 @@ Test("HTML export keeps the reference of a missing image", () =>
     Check(html.Contains("src=\"missing%20one.png\""), html[^200..]);
 });
 
+Test("HTML export forbids scripts and drops network image paths", () =>
+{
+    string html = HtmlExport.Build("t", "<img src=\"leaf-local:\\\\evil\\share\\x.png\"><img src=\"leaf-local:/&#9;/evil/share/x.png\"><img src=\"leaf-local:\\%3F%3F\\UNC\\evil\\share\\x.png\">", @"C:\nowhere\doc.md");
+    int csp = html.IndexOf("http-equiv=\"Content-Security-Policy\"");
+    Check(csp > 0 && csp < html.IndexOf("<title>") && csp < html.IndexOf("<style>"), "policy comes first");
+    Check(html.Contains("script-src 'none'; object-src 'none'"), "scripts and plug-ins forbidden");
+    Check(!html.Contains("evil"), html[^300..]);
+    Check(HtmlExport.Build("t", "<img src=\"leaf-local:a.png\">", null).Contains("src=\"a.png\""), "untitled documents keep relative references");
+});
+
 // ---------- Messages to the page ----------
 
 Test("JsonMessage escapes text and embeds stored settings", () =>

@@ -110,7 +110,9 @@
   // ---- Sanitizing and rendering ------------------------------------------------------------
 
   const BLOCKED = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'FRAME', 'FRAMESET', 'OBJECT', 'EMBED', 'APPLET',
-    'META', 'BASE', 'LINK', 'FORM', 'NOSCRIPT', 'PORTAL', 'AUDIO', 'VIDEO', 'SOURCE', 'TRACK', 'DIALOG', 'TEMPLATE', 'SLOT']);
+    'META', 'BASE', 'LINK', 'FORM', 'NOSCRIPT', 'PORTAL', 'AUDIO', 'VIDEO', 'SOURCE', 'TRACK', 'DIALOG', 'TEMPLATE', 'SLOT',
+    // Parsed differently the second time (when the page is exported), which could turn text into elements.
+    'XMP', 'NOEMBED', 'NOFRAMES', 'PLAINTEXT', 'MATH']);
   const URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'action', 'formaction', 'poster', 'background', 'data', 'srcset']);
   const SAFE_URL = /^(https?:|mailto:|data:image\/(png|jpe?g|gif|webp|bmp)[;,]|#|[^:]*$)/i;
 
