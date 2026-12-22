@@ -361,7 +361,8 @@ internal sealed class MainForm : Form
                 case Keys.O: if (shift) command = "toggleOutline"; else action = ShowOpenDialog; break;
                 case Keys.N: action = shift ? () => StartNewWindow(null) : NewDocument; break;
                 case Keys.S: action = () => RequestSave(shift); break;
-                case Keys.W when !shift: action = Close; break;                case Keys.P when !shift: command = "print"; break;
+                case Keys.W when !shift: action = Close; break;
+                case Keys.P when !shift: command = "print"; break;
                 case Keys.E: command = shift ? "toggleFiles" : "toggleEdit"; break;
             }
         }
@@ -689,6 +690,7 @@ internal sealed class MainForm : Form
     private void SetDirtyFromPage(bool dirty)
     {
         if (_dirty && !dirty) DropDraft();
+        if (!dirty && _diskText != null) _lastText = null; // every change was undone: the file has the current text
         _dirty = dirty;
         UpdateTitle();
     }
