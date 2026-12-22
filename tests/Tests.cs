@@ -417,6 +417,30 @@ Test("Recovery skips drafts of windows that are still open", () => InTempDir(dir
     Check(list.All(d => d.Key != open), "the open window's draft is not listed");
 }));
 
+Test("Recovery moves a draft when its file is renamed", () => InTempDir(dir =>
+{
+    var recovery = new Recovery(dir);
+    const string a = @"C:\Docs\a.md", b = @"C:\Docs\b.md";
+    recovery.Move(a, b, _ => false);
+    Equal(0, recovery.List(_ => false).Count, "nothing to move");
+
+    recovery.Save(Recovery.KeyFor(a), a, "from a", time: new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc));
+    recovery.Save(Recovery.KeyFor(b), b, "from an older b");
+    recovery.Move(a, b, _ => false);
+    Check(recovery.Find(Recovery.KeyFor(a), _ => false) == null, "old name has none");
+    var moved = recovery.Find(Recovery.KeyFor(b), _ => false);
+    Equal("from a", moved?.Text, "text");
+    Equal(b, moved?.Path, "path");
+    Equal(1, moved!.Time.ToUniversalTime().Day, "time kept");
+    Check(recovery.List(_ => false).Any(d => d.Path == null && d.Text == "from an older b"), "the other draft survives");
+
+    recovery.Move(b, @"C:\Docs\B.md", _ => false);
+    Equal(@"C:\Docs\B.md", recovery.Find(Recovery.KeyFor(b), _ => false)?.Path, "only the case changes");
+    recovery.Save(Recovery.KeyFor(a), a, "other window", new Recovery.Owner(4242, 1));
+    recovery.Move(a, @"C:\Docs\c.md", _ => true);
+    Check(recovery.Find(Recovery.KeyFor(a), _ => false) != null, "another window's draft is left alone");
+}));
+
 Test("Recovery deletes old drafts and ignores broken files", () => InTempDir(dir =>
 {
     var recovery = new Recovery(dir);

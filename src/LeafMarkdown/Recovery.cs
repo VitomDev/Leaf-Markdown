@@ -38,7 +38,7 @@ internal sealed partial class Recovery(string folder)
 
     private string FileFor(string key) => Path.Combine(folder, key + ".json");
 
-    public void Save(string key, string? path, string text, Owner? owner = null)
+    public void Save(string key, string? path, string text, Owner? owner = null, DateTime? time = null)
     {
         if (!IsKey(key)) return;
         var who = owner ?? Self;
@@ -50,7 +50,7 @@ internal sealed partial class Recovery(string folder)
         {
             w.WriteStartObject();
             if (path == null) w.WriteNull("path"); else w.WriteString("path", path);
-            w.WriteString("time", DateTime.UtcNow);
+            w.WriteString("time", time ?? DateTime.UtcNow);
             w.WriteNumber("pid", who.Id);
             w.WriteNumber("started", who.Started);
             w.WriteString("text", text);
@@ -64,6 +64,17 @@ internal sealed partial class Recovery(string folder)
         if (!IsKey(key)) return;
         try { File.Delete(FileFor(key)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    // The document was renamed: its draft, if it has one, goes with it. A draft already kept for the
+    // new name belongs to a file that is gone, and stays as an untitled document's.
+    public void Move(string oldPath, string newPath, Func<Owner, bool>? isAlive = null)
+    {
+        string from = KeyFor(oldPath), to = KeyFor(newPath);
+        if (Find(from, isAlive) is not { } draft) return;
+        if (from != to && Find(to, isAlive) is { } other) Save(NewUntitledKey(), null, other.Text, time: other.Time);
+        Save(to, newPath, draft.Text, time: draft.Time);
+        if (from != to) Delete(from);
     }
 
     // The draft for key, unless another open window is still working on it.

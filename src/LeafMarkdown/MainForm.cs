@@ -696,6 +696,12 @@ internal sealed class MainForm : Form
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
+    private static void MoveDraft(string from, string to)
+    {
+        try { Recovery.Default.Move(from, to); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
     private void DropDraft()
     {
         if (_draftKey != null) Recovery.Default.Delete(_draftKey);
@@ -1050,7 +1056,11 @@ internal sealed class MainForm : Form
                         return;
                     }
                     if (isDir) Directory.Move(path, target);
-                    else File.Move(path, target);
+                    else
+                    {
+                        File.Move(path, target);
+                        MoveDraft(path, target);
+                    }
 
                     // Follow the open document if it was renamed or is inside a renamed folder.
                     if (_path != null)
@@ -1061,12 +1071,15 @@ internal sealed class MainForm : Form
                             moved = target + _path[path.Length..];
                         if (moved != null)
                         {
+                            if (isDir) MoveDraft(_path, moved);
                             _path = moved;
+                            _draftKey = Recovery.KeyFor(moved);
                             Watch(moved);
                             UpdateTitle();
                             AppSettings.AddRecent(moved);
                             SendRecent();
                             Post(new JsonMessage("moved").Str("path", _path).Str("name", Path.GetFileName(_path)).Str("dir", Path.GetDirectoryName(_path)));
+                            if (!_dirty) OfferDraft(restore: false); // the offer on screen is for the old name
                         }
                     }
                     Post(new JsonMessage("fsDone").Str("dir", parent).Str("path", target).Str("from", path));
