@@ -36,6 +36,7 @@ internal sealed class MainForm : Form
     private TextFormat _format = TextFormat.Default;
     private string? _diskText;   // last text read from or written to disk, line breaks normalized to \n
     private string? _lastText;   // latest editor text the page sent, to restore it if the page restarts
+    private long _docId;         // changes with every "doc" message; the page's messages say which one they're about
     private bool _dirty;
     private bool _editing;
     private bool _closeConfirmed;
@@ -144,7 +145,7 @@ internal sealed class MainForm : Form
         if (_dirty && !_closeConfirmed)
         {
             e.Cancel = true;
-            BeginInvoke(() => RunAfterConfirm(() => { _closeConfirmed = true; Close(); }));
+            BeginInvoke(() => RunAfterConfirm(() => { DiscardChanges(); _closeConfirmed = true; Close(); }));
             return;
         }
         SaveWindow();
@@ -379,7 +380,14 @@ internal sealed class MainForm : Form
         {
             using var json = JsonDocument.Parse(e.WebMessageAsJson);
             var m = json.RootElement;
-            switch (m.GetProperty("type").GetString())
+            string? type = m.GetProperty("type").GetString();
+            // Sent before the page got the document that's open now: its text must not end up in this one.
+            if (type is "changed" or "dirty" or "backup" or "save" or "saveDone" or "format" && m.GetProperty("doc").GetInt64() != _docId)
+            {
+                if (type == "save") _afterSave = null;
+                return;
+            }
+            switch (type)
             {
                 case "ready": OnPageReady(); break;
                 case "link": HandleLink(Str(m, "href") ?? ""); break;
@@ -391,6 +399,7 @@ internal sealed class MainForm : Form
                 case "draft": OnDraftAction(Str(m, "action") ?? "", Str(m, "key")); break;
                 case "mode": _editing = m.GetProperty("editing").GetBoolean(); break;
                 case "save": OnSave(Str(m, "text") ?? "", m.GetProperty("saveAs").GetBoolean(), m.GetProperty("gen").GetInt64()); break;
+                case "saveDone": OnSaveDone(); break;
                 case "settings": AppSettings.UiJson = m.GetProperty("value").GetRawText(); break;
                 case "list": ListFolder(Str(m, "dir") ?? "", m.GetProperty("req").GetInt64()); break;
                 case "fs": FileOperation(Str(m, "op") ?? "", Str(m, "path") ?? "", Str(m, "name")); break;
@@ -462,7 +471,9 @@ internal sealed class MainForm : Form
     private static string Normalize(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n');
 
     // Runs action now, or after asking what to do with unsaved changes: Save runs it once the
-    // save succeeds, Don't save drops the changes, Cancel does nothing.
+    // save succeeds, Cancel does nothing. With Don't save the document is still dirty when action
+    // runs: action calls DiscardChanges once nothing can go wrong, so the changes survive if, for
+    // example, the other file can't be opened.
     private void RunAfterConfirm(Action action)
     {
         if (!_dirty) { action(); return; }
@@ -487,10 +498,15 @@ internal sealed class MainForm : Form
         }
         else if (result == discard)
         {
-            _dirty = false;
-            DropDraft();
             action();
         }
+    }
+
+    private void DiscardChanges()
+    {
+        if (!_dirty) return;
+        _dirty = false;
+        DropDraft();
     }
 
     private void OpenFile(string path)
@@ -514,7 +530,7 @@ internal sealed class MainForm : Form
     }
 
     // restoreDraft: the user picked this file's unsaved changes on the start screen.
-    private void LoadFile(string path, bool restoreDraft = false)
+    private bool LoadFile(string path, bool restoreDraft = false)
     {
         LoadedText loaded;
         try
@@ -527,18 +543,18 @@ internal sealed class MainForm : Form
             string reason = ex is FileNotFoundException or DirectoryNotFoundException ? "The file does not exist."
                 : ex is UnauthorizedAccessException ? "You don't have permission to read the file." : ex.Message;
             Post(new JsonMessage("error").Str("name", Path.GetFileName(path)).Str("message", reason));
-            return;
+            return false;
         }
 
         // Nothing below can fail halfway: _path must never point to a file whose text the page isn't
         // showing, or saving would overwrite it with another document.
         var rendered = MarkdownRenderer.Render(loaded.Text);
+        DiscardChanges();
         _path = path;
         _hasDocument = true;
         _format = loaded.Format;
         _diskText = Normalize(loaded.Text);
         _lastText = null;
-        _dirty = false;
         _draftKey = Recovery.KeyFor(path);
         _reloadRetries = 0;
         Watch(path);
@@ -547,16 +563,17 @@ internal sealed class MainForm : Form
         SendRecent();
         SendDocument(loaded.Text, rendered, reset: true);
         OfferDraft(restoreDraft);
+        return true;
     }
 
     private void NewDocument() => RunAfterConfirm(() =>
     {
+        DiscardChanges();
         _path = null;
         _hasDocument = true;
         _format = TextFormat.Default;
         _diskText = "";
         _lastText = null;
-        _dirty = false;
         _draftKey = Recovery.NewUntitledKey();
         Unwatch();
         UpdateTitle();
@@ -566,6 +583,8 @@ internal sealed class MainForm : Form
     private void SendDocument(string text, RenderedText rendered, bool reset)
     {
         Post(new JsonMessage("doc")
+            .Num("id", ++_docId)
+            .Bool("dirty", _dirty)
             .Str("path", _path)
             .Str("name", _path == null ? "Untitled" : Path.GetFileName(_path))
             .Str("dir", _path == null ? null : Path.GetDirectoryName(_path))
@@ -716,12 +735,12 @@ internal sealed class MainForm : Form
         {
             if (draft.Path != null && File.Exists(draft.Path)) { LoadFile(draft.Path, restoreDraft: true); return; }
             // An untitled document, or one whose file is gone: it comes back as a new document.
+            DiscardChanges();
             _path = null;
             _hasDocument = true;
             _format = TextFormat.Default;
             _diskText = "";
             _lastText = null;
-            _dirty = false;
             _draftKey = key;
             Unwatch();
             UpdateTitle();
@@ -781,10 +800,15 @@ internal sealed class MainForm : Form
             .Str("encoding", _format.EncodingName)
             .Str("eol", _format.NewLineName)
             .Bool("moved", moved));
+    }
 
+    // The page has answered "saved" with whether there are changes made since (typed while the file
+    // was being written), so what was waiting for the save can go on without losing them.
+    private void OnSaveDone()
+    {
         var after = _afterSave;
         _afterSave = null;
-        after?.Invoke();
+        if (after != null) RunAfterConfirm(after);
     }
 
     private void SetFormat(string? encoding, string? eol)
@@ -971,7 +995,7 @@ internal sealed class MainForm : Form
                     if (op == "newFolder") Directory.CreateDirectory(target);
                     else File.WriteAllBytes(target, []);
                     Post(new JsonMessage("fsDone").Str("dir", path).Str("path", target));
-                    if (op == "newFile") RunAfterConfirm(() => { LoadFile(target); Post(new JsonMessage("command").Str("name", "edit")); });
+                    if (op == "newFile") RunAfterConfirm(() => { if (LoadFile(target)) Post(new JsonMessage("command").Str("name", "edit")); });
                     break;
                 }
                 case "rename":

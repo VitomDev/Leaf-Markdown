@@ -3,7 +3,8 @@
 (() => {
   'use strict';
   const host = window.chrome.webview;
-  const post = msg => host.postMessage(msg);
+  // Every message says which document it's about, so the host can ignore those about a previous one.
+  const post = msg => host.postMessage({ ...msg, doc: state.docId });
 
   // UI elements are looked up once, before any document is shown: a heading in the document
   // could otherwise get the same id.
@@ -29,6 +30,7 @@
     version: '',
     hasDoc: false,
     doc: null,              // { path, name, dir, encoding, eol }
+    docId: 0,               // the host's number for it
     text: '',               // the document's text while the editor isn't loaded
     editor: null,
     editorLoading: null,
@@ -231,9 +233,10 @@
 
   function currentText() { return state.editor ? state.editor.getText() : state.text; }
 
-  function updateDirty() {
+  // always: tell the host even if nothing changed here, because it may think otherwise.
+  function updateDirty(always = false) {
     const dirty = state.forcedDirty || (state.editor && state.savedDoc !== null && !state.editor.doc.eq(state.savedDoc)) || false;
-    if (dirty === state.dirty) return;
+    if (dirty === state.dirty && !always) return;
     state.dirty = dirty;
     ui.dirty.hidden = !dirty;
     post({ type: 'dirty', value: dirty });
@@ -248,20 +251,21 @@
 
   function onDoc(msg) {
     state.hasDoc = true;
+    state.docId = msg.id;
     ui.start.hidden = true;
     ui.content.hidden = false;
     setDocInfo(msg);
     state.text = msg.text;
-    state.forcedDirty = false;
+    state.forcedDirty = msg.dirty; // unsaved changes put back after the page restarted
     clearTimeout(backupTimer);
     backupTimer = 0;
     hideBanner();
     if (state.editor) {
+      state.savedDoc = null; // or the new text would count as a change
       state.editor.setText(msg.text, !msg.reset);
       state.savedDoc = state.editor.doc;
     }
-    state.dirty = true; // force the update below to post the clean state
-    updateDirty();
+    updateDirty(true);
     renderPreview(msg.html, msg.reset);
     if (msg.reset) state.plain = false;
     notePlain(msg.plain);
@@ -1393,8 +1397,9 @@
     state.forcedDirty = false;
     setDocInfo(msg);
     if (!state.editor) state.text = currentText();
-    state.dirty = true;
-    updateDirty();
+    updateDirty(true);
+    if (state.dirty) scheduleBackup(); // typed while saving: the host has just dropped the copy
+    post({ type: 'saveDone' });
     if (msg.moved) {
       // Image paths are resolved against the new folder; the tree may need to show the new file.
       requestRender();
@@ -1576,7 +1581,7 @@
       case 'render': onRender(msg); break;
       case 'saved': onSaved(msg); break;
       case 'command': onCommand(msg.name); break;
-      case 'dirty': state.forcedDirty = msg.value; state.dirty = !msg.value; updateDirty(); break;
+
       case 'conflict':
         showBanner(`"${state.doc?.name}" was changed by another program.`, [
           { label: 'Reload', run: () => post({ type: 'cmd', name: 'reload' }) },
