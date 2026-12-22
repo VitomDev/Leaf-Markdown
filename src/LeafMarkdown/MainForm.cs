@@ -230,11 +230,36 @@ internal sealed class MainForm : Form
         _web.PermissionRequested += OnPermissionRequested;
         _web.WebMessageReceived += OnWebMessageReceived;
         _web.ContextMenuRequested += OnContextMenuRequested;
-        _web.ProcessFailed += (_, _) => { _pageReady = false; _web?.Navigate(Origin + "/"); };
+        _web.ProcessFailed += OnProcessFailed;
         _controller.AcceleratorKeyPressed += OnAcceleratorKeyPressed;
 
         _web.Navigate(Origin + "/");
         _controller.MoveFocus(CoreWebView2MoveFocusReason.Programmatic);
+    }
+
+    // Only the page's own process or the whole browser take the page with them. The others (GPU,
+    // network...) are restarted by WebView2, and reloading then would throw away the page's state.
+    private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        if (sender != _web) return;
+        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+        {
+            _pageReady = false;
+            _web!.Navigate(Origin + "/");
+        }
+        else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+        {
+            // The control is dead too: OnPageReady puts the document in the new one.
+            _pageReady = false;
+            var old = _controller;
+            _controller = null;
+            _web = null;
+            BeginInvoke(async () =>
+            {
+                try { old?.Close(); } catch (Exception ex) when (ex is COMException or InvalidOperationException) { }
+                if (!IsDisposed) await InitWebViewAsync();
+            });
+        }
     }
 
     // Reading the clipboard is how pasted images reach the editor; everything else is denied.
@@ -336,17 +361,15 @@ internal sealed class MainForm : Form
                 case Keys.O: if (shift) command = "toggleOutline"; else action = ShowOpenDialog; break;
                 case Keys.N: action = shift ? () => StartNewWindow(null) : NewDocument; break;
                 case Keys.S: action = () => RequestSave(shift); break;
-                case Keys.W when !shift: action = Close; break;
-                case Keys.R when !shift: action = () => ReloadFromDisk(ask: true); break;
-                case Keys.P when !shift: command = "print"; break;
+                case Keys.W when !shift: action = Close; break;                case Keys.P when !shift: command = "print"; break;
                 case Keys.E: command = shift ? "toggleFiles" : "toggleEdit"; break;
             }
         }
-        else if (!ctrl && !alt && !shift)
-        {
-            if (key == Keys.F5) action = () => ReloadFromDisk(ask: true);
-            else if (key == Keys.F1) command = "shortcuts";
-        }
+        else if (!ctrl && !alt && !shift && key == Keys.F1) command = "shortcuts";
+
+        // Every shortcut that would make the browser reload the page (losing its state) reloads the file.
+        if (!alt && (key is Keys.F5 or Keys.BrowserRefresh || (ctrl && key == Keys.R)))
+            action = () => ReloadFromDisk(ask: true);
 
         if (action != null || command != null)
         {
@@ -367,7 +390,9 @@ internal sealed class MainForm : Form
 
     private void Post(JsonMessage message)
     {
-        if (_pageReady && _web != null) _web.PostWebMessageAsJson(message.ToString());
+        if (!_pageReady || _web == null) return;
+        try { _web.PostWebMessageAsJson(message.ToString()); }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException) { } // the browser just died: see OnProcessFailed
     }
 
     private void Toast(string text, bool error = false) =>
@@ -419,6 +444,7 @@ internal sealed class MainForm : Form
     private void OnPageReady()
     {
         _pageReady = true;
+        _afterSave = null; // a page that went away won't answer it
         string version = Application.ProductVersion.Split('+')[0];
         Post(new JsonMessage("init")
             .Str("version", version)
@@ -638,10 +664,10 @@ internal sealed class MainForm : Form
             _format = loaded.Format;
             _diskText = Normalize(loaded.Text);
             _lastText = null;
-            _dirty = false;
-            DropDraft();
+            DiscardChanges();
             UpdateTitle();
             SendDocument(loaded.Text, rendered, reset: false);
+            OfferDraft(restore: false); // still there if it was offered and not answered yet
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -663,7 +689,9 @@ internal sealed class MainForm : Form
 
     private void SaveDraft(string? text)
     {
-        if (!_hasDocument || !_dirty || _draftKey == null || text == null) return;
+        if (!_hasDocument || text == null) return;
+        _lastText = text; // in Edit mode nothing else brings the text here
+        if (!_dirty || _draftKey == null) return;
         try { Recovery.Default.Save(_draftKey, _path, text); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
@@ -753,6 +781,16 @@ internal sealed class MainForm : Form
     private void RequestSave(bool saveAs)
     {
         if (!_hasDocument) { _afterSave = null; return; }
+        if (!_pageReady)
+        {
+            // The page is gone and may not come back: save the last text it sent.
+            var after = _afterSave;
+            _afterSave = null;
+            if (_lastText == null) return;
+            OnSave(_lastText, saveAs, 0);
+            if (!_dirty) after?.Invoke();
+            return;
+        }
         Post(new JsonMessage("command").Str("name", saveAs ? "saveAs" : "save"));
     }
 
@@ -953,6 +991,7 @@ internal sealed class MainForm : Form
         _lastText = null;
         _format = loaded.Format;
         SendDocument(loaded.Text, rendered, reset: false);
+        OfferDraft(restore: false);
     }
 
     // ---- Folder tree -------------------------------------------------------------------------
@@ -1055,6 +1094,7 @@ internal sealed class MainForm : Form
                     if (_path != null && (string.Equals(_path, path, StringComparison.OrdinalIgnoreCase) ||
                         (isDir && _path.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))))
                     {
+                        _lastText ??= _diskText;
                         _diskText = null;
                         Post(new JsonMessage("deleted"));
                     }
