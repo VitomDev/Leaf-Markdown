@@ -204,14 +204,10 @@
     const added = fresh.slice(head, fresh.length - tail);
     added.forEach((n, i) => signatures.set(n, freshSigs[head + i]));
     const frag = document.createDocumentFragment();
-    frag.append(...added);
+    for (const n of added) frag.append(n); // not append(...added): too many arguments overflow the stack
+    // One search for all of them: one per block takes minutes in a document with many.
+    frag.querySelectorAll('pre code[class*="language-"]').forEach(el => { try { hljs.highlightElement(el); } catch { } });
     ui.content.insertBefore(frag, anchor);
-
-    for (const node of added) {
-      if (node.nodeType !== 1) continue;
-      const blocks = node.matches('pre code[class*="language-"]') ? [node] : node.querySelectorAll('pre code[class*="language-"]');
-      blocks.forEach(el => { try { hljs.highlightElement(el); } catch { } });
-    }
     setTaskBoxes();
     state.anchors = null;
     if (reset) ui.preview.scrollTop = 0;
@@ -664,7 +660,7 @@
       ui.outline.replaceChildren(note);
       return;
     }
-    const min = Math.min(...[...heads].map(h => +h.tagName[1]));
+    const min = [...heads].reduce((m, h) => Math.min(m, +h.tagName[1]), 6);
     const items = [...heads].map(h => {
       const level = +h.tagName[1];
       const a = document.createElement('a');
@@ -678,7 +674,9 @@
       a.addEventListener('keydown', e => { if (e.key === 'Enter') goToHeading(h); });
       return a;
     });
-    ui.outline.replaceChildren(...items);
+    const list = document.createDocumentFragment();
+    for (const item of items) list.append(item);
+    ui.outline.replaceChildren(list);
     updateActiveHeading();
   }
 
