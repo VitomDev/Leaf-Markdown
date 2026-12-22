@@ -65,19 +65,22 @@ internal sealed partial class Recovery(string folder)
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    // A file, or a folder with files in it, was renamed: the drafts for them follow. Those of other
-    // open windows are left alone.
+    // A file, or a folder with files in it, was renamed: the drafts for them follow. What was left of
+    // an earlier file with the new name isn't about this one: it loses its path, so it's offered as an
+    // untitled document. Those of other open windows are left alone.
     public void Move(string oldPath, string newPath, Func<Owner, bool>? isAlive = null)
     {
-        foreach (var draft in ReadAll(isAlive))
-        {
-            if (draft.Path == null) continue;
-            if (string.Equals(draft.Path, oldPath, StringComparison.OrdinalIgnoreCase))
-                Save(draft.Key, newPath, draft.Text, draft.Owner, draft.Time);
-            else if (draft.Path.StartsWith(oldPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                Save(draft.Key, newPath + draft.Path[oldPath.Length..], draft.Text, draft.Owner, draft.Time);
-        }
+        var drafts = ReadAll(isAlive);
+        if (!string.Equals(oldPath, newPath, StringComparison.OrdinalIgnoreCase))
+            foreach (var draft in drafts)
+                if (draft.Owner != Self && IsAtOrIn(draft.Path, newPath)) Save(draft.Key, null, draft.Text, draft.Owner, draft.Time);
+        foreach (var draft in drafts)
+            if (IsAtOrIn(draft.Path, oldPath)) Save(draft.Key, newPath + draft.Path![oldPath.Length..], draft.Text, draft.Owner, draft.Time);
     }
+
+    private static bool IsAtOrIn(string? path, string parent) => path != null &&
+        (string.Equals(path, parent, StringComparison.OrdinalIgnoreCase) ||
+         path.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
 
     // The drafts for a file that no other open window owns, newest first.
     public IReadOnlyList<Draft> FindFor(string path, Func<Owner, bool>? isAlive = null) =>

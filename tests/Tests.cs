@@ -466,6 +466,31 @@ Test("Recovery finds every draft of a file, whichever window or version left it"
     Equal(@"C:\Docs\a.md", recovery.Find(live, _ => false)?.Path, "the open window's is left alone");
 }));
 
+Test("Recovery doesn't give a renamed file what was left of an earlier one with that name", () => InTempDir(dir =>
+{
+    var recovery = new Recovery(dir);
+    Recovery.Owner open = new(4242, 1234), gone = new(4243, 99);
+    bool Alive(Recovery.Owner o) => o == open;
+    var time = DateTime.UtcNow.AddHours(-1);
+    string left = Recovery.NewKey(), inside = Recovery.NewKey(), live = Recovery.NewKey(), own = Recovery.NewKey();
+    recovery.Save(left, @"C:\Docs\Target.md", "left", gone, time);
+    recovery.Save(live, @"C:\Docs\target.md", "another window's", open);
+    recovery.Save(own, @"C:\Docs\target.md", "this window's");
+    recovery.Save(Recovery.NewKey(), @"C:\Docs\a.md", "of a.md", gone);
+
+    recovery.Move(@"C:\Docs\a.md", @"C:\Docs\target.md", Alive);
+    Equal("of a.md,this window's", string.Join(",", recovery.FindFor(@"C:\Docs\target.md", Alive).Select(d => d.Text).Order()), "only its own");
+    var draft = recovery.List(Alive).Single(d => d.Key == left);
+    Check(draft.Path == null && draft.Text == "left" && draft.Owner == gone && draft.Time.ToUniversalTime() == time, "still offered, as untitled");
+    Equal(@"C:\Docs\target.md", recovery.Find(live, _ => false)?.Path, "the open window's is left alone");
+
+    recovery.Save(inside, @"C:\New\x.md", "inside", gone);
+    recovery.Move(@"C:\Docs", @"C:\New", Alive);
+    Check(recovery.Find(inside, Alive) is { Path: null }, "a folder's too");
+    recovery.Move(@"C:\New", @"C:\NEW", Alive);
+    Equal(2, recovery.FindFor(@"C:\new\target.md", Alive).Count, "a change of case keeps them");
+}));
+
 Test("Recovery deletes old drafts and ignores broken files", () => InTempDir(dir =>
 {
     var recovery = new Recovery(dir);
