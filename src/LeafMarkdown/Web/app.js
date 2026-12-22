@@ -116,6 +116,13 @@
   const URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'action', 'formaction', 'poster', 'background', 'data', 'srcset']);
   const SAFE_URL = /^(https?:|mailto:|data:image\/(png|jpe?g|gif|webp|bmp)[;,]|#|[^:]*$)/i;
 
+  // An element's id is also a property of window, below the page's own variables but above what
+  // window inherits from EventTarget and Object: id="addEventListener" would break the editor.
+  // These ids, and the ones Leaf's own UI uses, are renamed; data-lf-id keeps the original, so
+  // links to them still work.
+  const RESERVED_IDS = new Set([...Object.getOwnPropertyNames(EventTarget.prototype), ...Object.getOwnPropertyNames(Object.prototype), 'CM', 'LeafEditor']);
+  const isReservedId = id => id.startsWith('lf-') || RESERVED_IDS.has(id);
+
   function sanitize(fragment) {
     const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_ELEMENT);
     const remove = [];
@@ -126,8 +133,12 @@
         if (name.startsWith('on') || name === 'srcset' || name === 'srcdoc' || name === 'formaction' ||
             name === 'autofocus' || name === 'contenteditable' || name === 'popover' || name.startsWith('data-lf')) {
           el.removeAttribute(attr.name);
-        } else if (name === 'id' && attr.value.startsWith('lf-')) {
+        } else if (name === 'name' && el.tagName !== 'A') {
+          // <img name="createElement"> would replace document.createElement.
           el.removeAttribute(attr.name);
+        } else if (name === 'id' && isReservedId(attr.value)) {
+          el.setAttribute('data-lf-id', attr.value);
+          el.setAttribute('id', 'doc-' + attr.value);
         } else if (URL_ATTRS.has(name) && !SAFE_URL.test(attr.value.trim())) {
           if (/^([a-z]:[\\/]|file:)/i.test(attr.value.trim())) continue;
           el.removeAttribute(attr.name);
@@ -1400,6 +1411,10 @@
       img.setAttribute('src', 'leaf-local:' + img.getAttribute('data-lf-src'));
       img.removeAttribute('data-lf-src');
     });
+    clone.querySelectorAll('[data-lf-id]').forEach(e => {
+      e.setAttribute('id', e.getAttribute('data-lf-id'));
+      e.removeAttribute('data-lf-id');
+    });
     clone.querySelectorAll('input[type=checkbox]').forEach(b => b.setAttribute('disabled', ''));
     const title = (state.doc?.name || 'Document').replace(/\.[^.]+$/, '');
     post({ type: 'exportHtml', body: clone.innerHTML, title });
@@ -1415,7 +1430,8 @@
     e.preventDefault();
     if (href.startsWith('#')) {
       const id = decodeURIComponent(href.slice(1));
-      const target = ui.content.querySelector('#' + CSS.escape(id)) || ui.content.querySelector(`[name="${CSS.escape(id)}"]`);
+      const name = CSS.escape(id);
+      const target = ui.content.querySelector(`[id="${name}"], [data-lf-id="${name}"]`) || ui.content.querySelector(`a[name="${name}"]`);
       if (target) {
         state.scrollLeader = 'preview';
         ui.preview.scrollTop = target.getBoundingClientRect().top - ui.preview.getBoundingClientRect().top + ui.preview.scrollTop - 12;
