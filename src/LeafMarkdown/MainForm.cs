@@ -401,11 +401,12 @@ internal sealed class MainForm : Form
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         if (!e.Source.StartsWith(Origin + "/", StringComparison.Ordinal)) return;
+        string? type = null;
         try
         {
             using var json = JsonDocument.Parse(e.WebMessageAsJson);
             var m = json.RootElement;
-            string? type = m.GetProperty("type").GetString();
+            type = m.GetProperty("type").GetString();
             // Sent before the page got the document that's open now: its text must not end up in this one.
             if (type is "changed" or "dirty" or "backup" or "save" or "saveDone" or "format" && m.GetProperty("doc").GetInt64() != _docId)
             {
@@ -435,7 +436,12 @@ internal sealed class MainForm : Form
                 case "exportHtml": ExportHtml(Str(m, "body") ?? "", Str(m, "title") ?? ""); break;
             }
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            if (type != "save") return;
+            _afterSave = null;
+            MessageBox.Show(this, "Could not save the document.\n\n" + ex.Message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private static string? Str(JsonElement m, string name) =>

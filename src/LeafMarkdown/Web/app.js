@@ -4,7 +4,14 @@
   'use strict';
   const host = window.chrome.webview;
   // Every message says which document it's about, so the host can ignore those about a previous one.
-  const post = msg => host.postMessage({ ...msg, doc: state.docId });
+  // Half an emoji (a lone surrogate, e.g. from a paste) can't be read by the host nor saved in any
+  // encoding: it goes as U+FFFD, or the whole message would be lost.
+  const wellFormed = v => typeof v === 'string' ? v.toWellFormed() : Array.isArray(v) ? v.map(wellFormed) : v;
+  const post = msg => {
+    const out = { doc: state.docId };
+    for (const [key, value] of Object.entries(msg)) out[key] = wellFormed(value);
+    host.postMessage(out);
+  };
 
   // UI elements are looked up once, before any document is shown: a heading in the document
   // could otherwise get the same id.
