@@ -133,54 +133,77 @@ internal static class DocumentFile
     }
 
     // Writes to a temporary file next to the target and then swaps it in, so a crash or a full disk
-    // never leaves a half-written document. Falls back to writing in place where the swap isn't
-    // possible (some network shares, or a file another program holds without delete sharing).
-    public static TextFormat Write(string path, string text, TextFormat format)
+    // never leaves a half-written document. Writes in place only where the swap isn't possible: the
+    // folder doesn't allow new files, some network shares, or a file another program holds without
+    // delete sharing. A full disk, or any other error writing the temporary file, is reported with
+    // the document untouched. writeTemp is replaced only by the tests.
+    public static TextFormat Write(string path, string text, TextFormat format, Action<FileStream, byte[]>? writeTemp = null)
     {
         byte[] bytes = Encode(text, format, out var used);
         string dir = Path.GetDirectoryName(path)!;
         string temp = Path.Combine(dir, "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N")[..8] + ".leaf-tmp");
-        bool swapped = false;
+
+        FileStream? stream = null;
+        try { stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && !IsDiskFull(ex)) { }
+        if (stream == null)
+        {
+            WriteInPlace(path, bytes);
+            return used;
+        }
+
+        bool written = false;
         try
         {
-            using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (stream)
             {
-                fs.Write(bytes);
-                fs.Flush(flushToDisk: true);
+                (writeTemp ?? WriteAll)(stream, bytes);
+                stream.Flush(flushToDisk: true);
             }
-            if (File.Exists(path))
+            try
             {
-                try
-                {
-                    File.Replace(temp, path, null, ignoreMetadataErrors: true);
-                    swapped = true;
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+                if (File.Exists(path)) File.Replace(temp, path, null, ignoreMetadataErrors: true);
+                else File.Move(temp, path);
             }
-            else
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
             {
-                File.Move(temp, path);
-                swapped = true;
+                WriteInPlace(path, bytes);
             }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // The folder may not allow creating files next to the document: write in place below.
+            written = true;
         }
         finally
         {
-            if (!swapped) try { File.Delete(temp); } catch { }
-        }
-
-        if (swapped) return used;
-
-        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read))
-        {
-            fs.Write(bytes);
-            fs.Flush(flushToDisk: true);
+            // If the swap failed halfway and took the document with it, the temporary file is the only copy.
+            if (written || File.Exists(path) || new FileInfo(temp) is { Exists: true } t && t.Length < bytes.Length)
+                try { File.Delete(temp); } catch { }
         }
         return used;
     }
+
+    // Overwrites the file without emptying it first: room for a longer text is reserved before
+    // anything changes, so a full disk leaves the old content as it was.
+    internal static void WriteInPlace(string path, byte[] bytes)
+    {
+        using var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+        long before = fs.Length;
+        if (bytes.Length > before)
+        {
+            try { fs.SetLength(bytes.Length); }
+            catch (IOException)
+            {
+                try { fs.SetLength(before); } catch (IOException) { }
+                throw;
+            }
+        }
+        WriteAll(fs, bytes);
+        fs.SetLength(bytes.Length);
+        fs.Flush(flushToDisk: true);
+    }
+
+    private static void WriteAll(FileStream stream, byte[] bytes) => stream.Write(bytes);
+
+    // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL and ERROR_DISK_QUOTA_EXCEEDED.
+    internal static bool IsDiskFull(Exception ex) => (ex.HResult & 0xFFFF) is 39 or 112 or 1295;
 
     private static Encoding Windows1252()
     {

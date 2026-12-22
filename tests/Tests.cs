@@ -117,6 +117,38 @@ Test("Write works on a file another program has open for reading", () => InTempD
     Equal(1, Directory.GetFiles(dir).Length, "no temp file left");
 }));
 
+Test("Write on a full disk reports it and leaves the document as it was", () => InTempDir(dir =>
+{
+    string path = Path.Combine(dir, "doc.md");
+    File.WriteAllText(path, "precious");
+    var full = new IOException("There is not enough space on the disk.", unchecked((int)0x80070070));
+    try
+    {
+        DocumentFile.Write(path, "new text", TextFormat.Default, (fs, bytes) => { fs.Write(bytes.AsSpan(0, 3)); throw full; });
+        throw new Exception("no exception");
+    }
+    catch (IOException ex) { Check(ex == full, ex.Message); }
+    Equal("precious", File.ReadAllText(path), "content");
+    Equal(1, Directory.GetFiles(dir).Length, "no temp file left");
+    Check(DocumentFile.IsDiskFull(full) && !DocumentFile.IsDiskFull(new UnauthorizedAccessException()), "IsDiskFull");
+}));
+
+Test("Write falls back to writing in place when the file can't be swapped", () => InTempDir(dir =>
+{
+    string path = Path.Combine(dir, "doc.md");
+    foreach (string text in new[] { "much longer than before", "short" })
+    {
+        if (!File.Exists(path)) File.WriteAllText(path, "before");
+        // Open without delete sharing, so File.Replace fails.
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            DocumentFile.Write(path, text, TextFormat.Default);
+        Equal(text, File.ReadAllText(path), "content");
+        DocumentFile.WriteInPlace(path, Encoding.UTF8.GetBytes(text + "!"));
+        Equal(text + "!", File.ReadAllText(path), "in place");
+    }
+    Equal(1, Directory.GetFiles(dir).Length, "no temp file left");
+}));
+
 Test("Read refuses files over 64 MB", () => InTempDir(dir =>
 {
     string path = Path.Combine(dir, "big.md");
