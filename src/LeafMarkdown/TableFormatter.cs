@@ -60,15 +60,17 @@ internal static class TableFormatter
         return sb.ToString();
     }
 
-    // Splits on pipes that aren't escaped (\|) or inside a code span.
+    // Splits on pipes that aren't escaped (\|) or inside a code span. A backtick run that is never
+    // closed doesn't start a code span, so the pipes after it still separate cells.
     private static List<string> SplitRow(string line)
     {
         var cells = new List<string>();
         var cell = new StringBuilder();
-        int tickRun = 0;
+        bool endsWithPipe = false;
         for (int i = 0; i < line.Length; i++)
         {
             char ch = line[i];
+            endsWithPipe = false;
             if (ch == '\\' && i + 1 < line.Length)
             {
                 cell.Append(ch).Append(line[++i]);
@@ -76,18 +78,19 @@ internal static class TableFormatter
             }
             if (ch == '`')
             {
-                int run = 1;
-                while (i + run < line.Length && line[i + run] == '`') run++;
-                if (tickRun == 0) tickRun = run;
-                else if (tickRun == run) tickRun = 0;
-                cell.Append('`', run);
-                i += run - 1;
+                int run = TickRun(line, i);
+                int close = i + run;
+                while (close < line.Length && TickRun(line, close) != run) close += Math.Max(TickRun(line, close), 1);
+                int end = close < line.Length ? close + run : i + run;
+                cell.Append(line, i, end - i);
+                i = end - 1;
                 continue;
             }
-            if (ch == '|' && tickRun == 0)
+            if (ch == '|')
             {
                 cells.Add(cell.ToString().Trim());
                 cell.Clear();
+                endsWithPipe = true;
                 continue;
             }
             cell.Append(ch);
@@ -96,8 +99,15 @@ internal static class TableFormatter
 
         // The outer pipes are optional: "| a | b |" and "a | b" are the same row.
         if (line.StartsWith('|')) cells.RemoveAt(0);
-        if (line.EndsWith('|') && !line.EndsWith("\\|") && cells.Count > 0) cells.RemoveAt(cells.Count - 1);
+        if (endsWithPipe && cells.Count > 0) cells.RemoveAt(cells.Count - 1);
         return cells;
+    }
+
+    private static int TickRun(string line, int start)
+    {
+        int end = start;
+        while (end < line.Length && line[end] == '`') end++;
+        return end - start;
     }
 
     private static Align? ParseDelimiter(string cell)

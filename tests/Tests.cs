@@ -170,6 +170,15 @@ Test("Format leaves escaped pipes and pipes in code alone", () =>
     Equal("| x      | y     |\n| ------ | ----- |\n| a \\| b | `c|d` |", t, "table");
 });
 
+Test("Format never drops cells after an unclosed backtick", () =>
+{
+    Equal("| x   | y   |\n| --- | --- |\n| a ` | b   |", TableFormatter.Format(["| x | y |", "|---|---|", "| a ` | b |"]), "one backtick");
+    Equal("| x      | y   |\n| ------ | --- |\n| `` a ` | b   |", TableFormatter.Format(["x | y", "---|---", "`` a ` | b"]), "runs of different length");
+    Equal("| x        | y   |\n| -------- | --- |\n| ``a`\\|`` | b   |", TableFormatter.Format(["| x | y |", "|---|---|", "| ``a`\\|`` | b |"]), "closed span");
+    Equal("| x      | y   |\n| ------ | --- |\n| `a\\|b` | c   |", TableFormatter.Format(["| x | y |", "|---|---|", "| `a\\|b` | c |"]), "escaped pipe in code");
+    Equal("| x   | y   |\n| --- | --- |\n| a   | b\\\\ |", TableFormatter.Format(["| x | y |", "|---|---|", "| a | b\\\\|"]), "escaped backslash before the last pipe");
+});
+
 Test("Format counts wide characters twice and keeps indentation", () =>
 {
     string? t = TableFormatter.Format(["  | 中文 | a |", "  |---|---|"]);
