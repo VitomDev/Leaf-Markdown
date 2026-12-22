@@ -37,17 +37,28 @@ internal sealed class MainForm : Form
     private string? _diskText;   // last text read from or written to disk, line breaks normalized to \n
     private string? _lastText;   // latest editor text the page sent, to restore it if the page restarts
     private long _docId;         // changes with every "doc" message; the page's messages say which one they're about
+    private long _lastDocId;     // the last number given to a "doc" message, shown or not
+    private bool _docShown;      // the page has the document
+    private readonly Dictionary<long, (Action Shown, Action<bool> Refused)> _sentDocs = new(); // not answered yet
     private bool _dirty;
     private bool _editing;
     private bool _closeConfirmed;
-    private Action? _afterSave;
+    private bool _closing;       // waiting for the page before asking about unsaved changes
+    private Action<bool>? _afterSave;
+    private TaskDialogPage? _copyDialog;
+    private bool? _saving;       // a save the page hasn't answered yet, and whether it's "Save as"
+    private DateTime _lastTextTime;
+    private bool _unresponsive;  // the page didn't answer in time, and nothing has come from it since
     private string? _pendingPath;
     private string? _lastExport;
-    private string? _draftKey;   // where this document's unsaved changes are kept (see Recovery)
+    private string? _draftKey;   // where this window keeps this document's unsaved changes (see Recovery)
+    private string? _restoring;  // the draft being put in the document, until the page has done it
 
     private FileSystemWatcher? _watcher;
     private readonly System.Windows.Forms.Timer _reloadTimer = new() { Interval = 150 };
     private int _reloadRetries;
+    private readonly System.Windows.Forms.Timer _saveTimer = new() { Interval = 8000 };
+    private readonly System.Windows.Forms.Timer _closeTimer = new() { Interval = 3000 };
 
     public MainForm(string? path)
     {
@@ -57,6 +68,8 @@ internal sealed class MainForm : Form
         RestoreWindow();
 
         _reloadTimer.Tick += (_, _) => { _reloadTimer.Stop(); OnDiskChanged(); };
+        _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); _unresponsive = true; OfferSaveCopy(); };
+        _closeTimer.Tick += (_, _) => { _unresponsive = true; AskToClose(); };
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
         if (!string.IsNullOrWhiteSpace(path))
@@ -145,11 +158,27 @@ internal sealed class MainForm : Form
         if (_dirty && !_closeConfirmed)
         {
             e.Cancel = true;
-            BeginInvoke(() => RunAfterConfirm(() => { DiscardChanges(); _closeConfirmed = true; Close(); }));
+            if (_closing) return;
+            _closing = true;
+            // A page that doesn't answer changes what the question has to say.
+            if (_unresponsive || !_docShown) BeginInvoke(AskToClose);
+            else
+            {
+                _closeTimer.Start();
+                Post(new JsonMessage("ping")); // what it had to say about the changes comes before the answer
+            }
             return;
         }
         SaveWindow();
         base.OnFormClosing(e);
+    }
+
+    private void AskToClose()
+    {
+        _closeTimer.Stop();
+        if (!_closing) return;
+        _closing = false;
+        RunAfterConfirm(_ => { DiscardChanges(); _closeConfirmed = true; Close(); });
     }
 
     protected override void Dispose(bool disposing)
@@ -159,6 +188,8 @@ internal sealed class MainForm : Form
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _watcher?.Dispose();
             _reloadTimer.Dispose();
+            _saveTimer.Dispose();
+            _closeTimer.Dispose();
             _controller?.Close();
         }
         base.Dispose(disposing);
@@ -242,15 +273,16 @@ internal sealed class MainForm : Form
     private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
     {
         if (sender != _web) return;
-        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive) _unresponsive = true;
+        else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
         {
-            _pageReady = false;
+            _pageReady = _docShown = false;
             _web!.Navigate(Origin + "/");
         }
         else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
         {
             // The control is dead too: OnPageReady puts the document in the new one.
-            _pageReady = false;
+            _pageReady = _docShown = false;
             var old = _controller;
             _controller = null;
             _web = null;
@@ -403,15 +435,16 @@ internal sealed class MainForm : Form
     {
         if (!e.Source.StartsWith(Origin + "/", StringComparison.Ordinal)) return;
         string? type = null;
+        _unresponsive = false;
         try
         {
             using var json = JsonDocument.Parse(e.WebMessageAsJson);
             var m = json.RootElement;
             type = m.GetProperty("type").GetString();
             // Sent before the page got the document that's open now: its text must not end up in this one.
-            if (type is "changed" or "dirty" or "backup" or "save" or "saveDone" or "format" && m.GetProperty("doc").GetInt64() != _docId)
+            if (type is "changed" or "dirty" or "backup" or "save" or "saveDone" or "format" or "pasteImage" or "formatTable" && m.GetProperty("doc").GetInt64() != _docId)
             {
-                if (type == "save") _afterSave = null;
+                if (type is "save" or "saveDone") { _afterSave = null; SaveAnswered(); }
                 return;
             }
             switch (type)
@@ -420,10 +453,12 @@ internal sealed class MainForm : Form
                 case "link": HandleLink(Str(m, "href") ?? ""); break;
                 case "cmd": RunCommand(Str(m, "name") ?? "", Str(m, "path")); break;
                 case "open": OpenFile(Str(m, "path") ?? ""); break;
+                case "shown" or "refused": OnDocAnswer(m, type == "shown"); break;
+                case "pong": if (_closing) BeginInvoke(AskToClose); break;
                 case "changed": OnTextChanged(Str(m, "text") ?? "", m.GetProperty("seq").GetInt64()); break;
                 case "dirty": SetDirtyFromPage(m.GetProperty("value").GetBoolean()); break;
                 case "backup": SaveDraft(Str(m, "text")); break;
-                case "draft": OnDraftAction(Str(m, "action") ?? "", Str(m, "key")); break;
+                case "draft": OnDraftAction(Str(m, "action") ?? "", Str(m, "key"), m.TryGetProperty("doc", out var d) ? d.GetInt64() : _docId); break;
                 case "mode": _editing = m.GetProperty("editing").GetBoolean(); break;
                 case "save": OnSave(Str(m, "text") ?? "", m.GetProperty("saveAs").GetBoolean(), m.GetProperty("gen").GetInt64()); break;
                 case "saveDone": OnSaveDone(); break;
@@ -431,7 +466,10 @@ internal sealed class MainForm : Form
                 case "list": ListFolder(Str(m, "dir") ?? "", m.GetProperty("req").GetInt64()); break;
                 case "fs": FileOperation(Str(m, "op") ?? "", Str(m, "path") ?? "", Str(m, "name")); break;
                 case "pasteImage": PasteImage(Str(m, "mime") ?? "", Str(m, "data") ?? ""); break;
-                case "drop": OnDrop(e, Str(m, "target") == "editor"); break;
+                case "drop":
+                    bool intoEditor = Str(m, "target") == "editor";
+                    if (!intoEditor || m.GetProperty("doc").GetInt64() == _docId) OnDrop(e, intoEditor);
+                    break;
                 case "formatTable": FormatTable(m); break;
                 case "format": SetFormat(Str(m, "encoding"), Str(m, "eol")); break;
                 case "exportHtml": ExportHtml(Str(m, "body") ?? "", Str(m, "title") ?? ""); break;
@@ -441,6 +479,7 @@ internal sealed class MainForm : Form
         {
             if (type != "save") return;
             _afterSave = null;
+            SaveAnswered();
             MessageBox.Show(this, "Could not save the document.\n\n" + ex.Message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
@@ -451,7 +490,9 @@ internal sealed class MainForm : Form
     private void OnPageReady()
     {
         _pageReady = true;
-        _afterSave = null; // a page that went away won't answer it
+        _docShown = false;
+        _sentDocs.Clear();
+        _unresponsive = false;
         string version = Application.ProductVersion.Split('+')[0];
         Post(new JsonMessage("init")
             .Str("version", version)
@@ -468,14 +509,26 @@ internal sealed class MainForm : Form
         else if (_hasDocument)
         {
             // The page restarted (its process crashed): put back what was on screen, edits included.
-            string text = _lastText ?? _diskText ?? "";
-            SendDocument(text, MarkdownRenderer.Render(text), reset: true);
+            var message = BuildDocument(_path, _lastText ?? _diskText ?? "", _format, reset: true, _dirty, discard: true);
+            void Failed(bool _) => MessageBox.Show(this, "The editor stopped and the document can't be shown again.", AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (message == null) BeginInvoke(() => Failed(true));
+            else ShowDocument(message.Value, shown: () =>
+            {
+                if (_dirty) Toast("The editor had to restart. " + (_lastText == null
+                    ? "Changes from the last few seconds couldn't be recovered." : $"Your changes are back as they were {DraftTime(_lastTextTime)}."), error: true);
+                OfferDraft(_restoring);
+            }, refused: Failed);
         }
         else
         {
             Post(new JsonMessage("empty"));
             SendDrafts();
         }
+
+        // What was waiting for the page that went away.
+        if (_closing) BeginInvoke(AskToClose);
+        if (_saving != null) BeginInvoke(OfferSaveCopy);
+        else _afterSave = null;
     }
 
     private void RunCommand(string name, string? path)
@@ -488,7 +541,7 @@ internal sealed class MainForm : Form
             case "newWindow": StartNewWindow(path); break;
             case "save": RequestSave(false); break;
             case "saveAs": RequestSave(true); break;
-            case "reload": ReloadFromDisk(ask: false); break;
+            case "reload": ReloadFromDisk(ask: false, discard: true); break;
             case "print": _web?.ShowPrintUI(CoreWebView2PrintDialogKind.Browser); break;
             case "exportPdf": _ = ExportPdfAsync(); break;
             case "insertImage": InsertImageFromDialog(); break;
@@ -504,13 +557,18 @@ internal sealed class MainForm : Form
     private static string Normalize(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n');
 
     // Runs action now, or after asking what to do with unsaved changes: Save runs it once the
-    // save succeeds, Cancel does nothing. With Don't save the document is still dirty when action
-    // runs: action calls DiscardChanges once nothing can go wrong, so the changes survive if, for
+    // save succeeds, Cancel does nothing. With Don't save action gets true and the document is still
+    // dirty: action calls DiscardChanges once nothing can go wrong, so the changes survive if, for
     // example, the other file can't be opened.
-    private void RunAfterConfirm(Action action)
+    private void RunAfterConfirm(Action<bool> action)
     {
-        if (!_dirty) { action(); return; }
+        if (!_dirty) { action(false); return; }
 
+        string text = "Your changes will be lost if you don't save them.";
+        if (_unresponsive || !_docShown)
+            text = "The editor isn't responding. " + (_lastText == null
+                ? "Leaf has no copy of your latest changes."
+                : $"Leaf has a copy of your text from {DraftTime(_lastTextTime)}, which Save can use. Don't save deletes that copy.");
         string name = _path == null ? "Untitled" : Path.GetFileName(_path);
         var save = new TaskDialogButton("Save");
         var discard = new TaskDialogButton("Don't save");
@@ -518,7 +576,7 @@ internal sealed class MainForm : Form
         {
             Caption = AppName,
             Heading = $"Save changes to {name}?",
-            Text = "Your changes will be lost if you don't save them.",
+            Text = text,
             Buttons = { save, discard, TaskDialogButton.Cancel },
             DefaultButton = save,
             Icon = TaskDialogIcon.Warning,
@@ -531,7 +589,7 @@ internal sealed class MainForm : Form
         }
         else if (result == discard)
         {
-            action();
+            action(true);
         }
     }
 
@@ -559,11 +617,13 @@ internal sealed class MainForm : Form
             Post(new JsonMessage("revealed"));
             return;
         }
-        RunAfterConfirm(() => LoadFile(full));
+        if (!_pageReady && !_hasDocument) { _pendingPath = full; return; }
+        RunAfterConfirm(discard => LoadFile(full, discard));
     }
 
-    // restoreDraft: the user picked this file's unsaved changes on the start screen.
-    private bool LoadFile(string path, bool restoreDraft = false)
+    // discard: the user said not to save the current document. restoreKey: the draft picked on the
+    // start screen. then runs once the file is open.
+    private void LoadFile(string path, bool discard = false, string? restoreKey = null, Action? then = null)
     {
         LoadedText loaded;
         try
@@ -573,60 +633,112 @@ internal sealed class MainForm : Form
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             if (ex is FileNotFoundException or DirectoryNotFoundException) { AppSettings.RemoveRecent(path); SendRecent(); }
-            string reason = ex is FileNotFoundException or DirectoryNotFoundException ? "The file does not exist."
-                : ex is UnauthorizedAccessException ? "You don't have permission to read the file." : ex.Message;
-            Post(new JsonMessage("error").Str("name", Path.GetFileName(path)).Str("message", reason));
-            return false;
+            CouldNotOpen(path, ex is FileNotFoundException or DirectoryNotFoundException ? "The file does not exist."
+                : ex is UnauthorizedAccessException ? "You don't have permission to read the file." : ex.Message);
+            return;
         }
 
-        // Nothing below can fail halfway: _path must never point to a file whose text the page isn't
-        // showing, or saving would overwrite it with another document.
-        var rendered = MarkdownRenderer.Render(loaded.Text);
-        DiscardChanges();
-        _path = path;
-        _hasDocument = true;
-        _format = loaded.Format;
-        _diskText = Normalize(loaded.Text);
-        _lastText = null;
-        _draftKey = Recovery.KeyFor(path);
-        _reloadRetries = 0;
-        Watch(path);
-        UpdateTitle();
-        AppSettings.AddRecent(path);
-        SendRecent();
-        SendDocument(loaded.Text, rendered, reset: true);
-        OfferDraft(restoreDraft);
-        return true;
+        SwitchDocument(path, loaded, discard, restoreKey, then, retry: again => LoadFile(path, again, restoreKey, then));
     }
 
-    private void NewDocument() => RunAfterConfirm(() =>
-    {
-        DiscardChanges();
-        _path = null;
-        _hasDocument = true;
-        _format = TextFormat.Default;
-        _diskText = "";
-        _lastText = null;
-        _draftKey = Recovery.NewUntitledKey();
-        Unwatch();
-        UpdateTitle();
-        SendDocument("", MarkdownRenderer.Render(""), reset: true);
-    });
+    private void CouldNotOpen(string? path, string reason) =>
+        Post(new JsonMessage("error").Str("name", path == null ? "the document" : Path.GetFileName(path)).Str("message", reason));
 
-    private void SendDocument(string text, RenderedText rendered, bool reset)
+    private void NewDocument() => RunAfterConfirm(discard => ShowUntitled(discard));
+
+    private void ShowUntitled(bool discard, string? restoreKey = null) =>
+        SwitchDocument(null, new LoadedText("", TextFormat.Default), discard, restoreKey, null, retry: again => ShowUntitled(again, restoreKey));
+
+    // Everything that can fail or take long comes before the current document is touched: the window
+    // and the page must never be on different documents, or saving would write one over the other.
+    // The page takes edits all along, so it has the last word: it refuses the new document if there's
+    // something to save that hadn't been asked about.
+    private void SwitchDocument(string? path, LoadedText loaded, bool discard, string? restoreKey, Action? then, Action<bool> retry)
     {
-        Post(new JsonMessage("doc")
-            .Num("id", ++_docId)
-            .Bool("dirty", _dirty)
-            .Str("path", _path)
-            .Str("name", _path == null ? "Untitled" : Path.GetFileName(_path))
-            .Str("dir", _path == null ? null : Path.GetDirectoryName(_path))
-            .Str("text", text)
-            .Str("html", rendered.Html)
-            .Bool("plain", rendered.PlainText)
-            .Str("encoding", _format.EncodingName)
-            .Str("eol", _format.NewLineName)
-            .Bool("reset", reset));
+        if (BuildDocument(path, loaded.Text, loaded.Format, reset: true, dirty: false, discard) is not { } message)
+        {
+            CouldNotOpen(path, "It's too large.");
+            return;
+        }
+
+        ShowDocument(message, shown: () =>
+        {
+            DiscardChanges();
+            _path = path;
+            _hasDocument = true;
+            _format = loaded.Format;
+            _diskText = Normalize(loaded.Text);
+            _lastText = null;
+            _draftKey = Recovery.NewKey();
+            _restoring = restoreKey;
+            _reloadRetries = 0;
+            if (path == null) Unwatch();
+            else
+            {
+                Watch(path);
+                AppSettings.AddRecent(path);
+                SendRecent();
+            }
+            UpdateTitle();
+            OfferDraft(restoreKey);
+            then?.Invoke();
+        }, refused: failed =>
+        {
+            if (failed) CouldNotOpen(path, "The editor couldn't show it.");
+            else BeginInvoke(() => RunAfterConfirm(retry));
+        });
+    }
+
+    // The "doc" message for a document, or null if it doesn't fit in one.
+    private (long Id, string Json)? BuildDocument(string? path, string text, TextFormat format, bool reset, bool dirty, bool discard)
+    {
+        try
+        {
+            var rendered = MarkdownRenderer.Render(text);
+            long id = ++_lastDocId;
+            return (id, new JsonMessage("doc")
+                .Num("id", id)
+                .Num("over", _docId)
+                .Bool("discard", discard)
+                .Bool("dirty", dirty)
+                .Str("path", path)
+                .Str("name", path == null ? "Untitled" : Path.GetFileName(path))
+                .Str("dir", path == null ? null : Path.GetDirectoryName(path))
+                .Str("text", text)
+                .Str("html", rendered.Html)
+                .Bool("plain", rendered.PlainText)
+                .Bool("tooLarge", rendered.TooLarge)
+                .Str("encoding", format.EncodingName)
+                .Str("eol", format.NewLineName)
+                .Bool("reset", reset)
+                .ToString());
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or OverflowException or OutOfMemoryException) { return null; }
+    }
+
+    // Sends the document; one of the actions runs when the page has answered: refused gets true if it
+    // couldn't show it, and false if it didn't want to. With the page down neither does, and
+    // OnPageReady sends the document that was open.
+    private void ShowDocument((long Id, string Json) message, Action shown, Action<bool> refused)
+    {
+        if (!_pageReady || _web == null) return;
+        _sentDocs[message.Id] = (shown, refused);
+        try { _web.PostWebMessageAsJson(message.Json); }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or OutOfMemoryException)
+        {
+            _sentDocs.Remove(message.Id);
+            refused(true);
+        }
+    }
+
+    private void OnDocAnswer(JsonElement m, bool shown)
+    {
+        long id = m.GetProperty("id").GetInt64();
+        if (!_sentDocs.Remove(id, out var sent)) return;
+        if (!shown) { sent.Refused(m.TryGetProperty("failed", out _)); return; }
+        _docId = id;
+        _docShown = true;
+        sent.Shown();
     }
 
     private void SendRecent() =>
@@ -642,11 +754,13 @@ internal sealed class MainForm : Form
     private void OnTextChanged(string text, long seq)
     {
         _lastText = text;
+        _lastTextTime = DateTime.UtcNow;
         var rendered = MarkdownRenderer.Render(text);
-        Post(new JsonMessage("render").Str("html", rendered.Html).Bool("plain", rendered.PlainText).Num("seq", seq));
+        Post(new JsonMessage("render").Str("html", rendered.Html).Bool("plain", rendered.PlainText).Bool("tooLarge", rendered.TooLarge).Num("seq", seq));
     }
 
-    private void ReloadFromDisk(bool ask)
+    // discard: the user already chose the file's version over their changes.
+    private void ReloadFromDisk(bool ask, bool discard = false)
     {
         if (_path == null) return;
         if (ask && _dirty)
@@ -662,19 +776,12 @@ internal sealed class MainForm : Form
                 Icon = TaskDialogIcon.Warning,
             };
             if (TaskDialog.ShowDialog(this, page) != reload) return;
+            discard = true;
         }
 
         try
         {
-            var loaded = DocumentFile.Read(_path);
-            var rendered = MarkdownRenderer.Render(loaded.Text);
-            _format = loaded.Format;
-            _diskText = Normalize(loaded.Text);
-            _lastText = null;
-            DiscardChanges();
-            UpdateTitle();
-            SendDocument(loaded.Text, rendered, reset: false);
-            OfferDraft(restore: false); // still there if it was offered and not answered yet
+            ShowDiskText(DocumentFile.Read(_path), discard, ifDirty: () => ReloadFromDisk(ask: true));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -682,10 +789,37 @@ internal sealed class MainForm : Form
         }
     }
 
+    // The file's new text replaces the one in the page, unless something was typed in the meantime.
+    private void ShowDiskText(LoadedText loaded, bool discard, Action ifDirty)
+    {
+        if (BuildDocument(_path, loaded.Text, loaded.Format, reset: false, dirty: false, discard) is not { } message)
+        {
+            Toast("Could not reload: the file is too large.", error: true);
+            return;
+        }
+
+        long current = _docId;
+        ShowDocument(message, shown: () =>
+        {
+            _format = loaded.Format;
+            _diskText = Normalize(loaded.Text);
+            _lastText = null;
+            DiscardChanges();
+            UpdateTitle();
+            OfferDraft(); // still there if it was offered and not answered yet
+        }, refused: failed =>
+        {
+            if (failed) Toast("Could not reload: the editor couldn't show the file.", error: true);
+            else if (_dirty && _docId == current) BeginInvoke(ifDirty);
+            else ScheduleReload(); // saved or reloaded since: look at the file again
+        });
+    }
+
     // ---- Unsaved changes recovery ----------------------------------------------------------
     // While the document is dirty the page sends its text every few seconds ("backup"); the copy is
     // dropped as soon as the changes are saved or thrown away. What a window that didn't close
-    // normally left behind is offered back when its file is opened again, or on the start screen.
+    // normally left behind is offered back when its file is opened again, or on the start screen, and
+    // is kept until the user restores or discards it.
 
     private void SetDirtyFromPage(bool dirty)
     {
@@ -695,16 +829,17 @@ internal sealed class MainForm : Form
         UpdateTitle();
     }
 
-    private void SaveDraft(string? text)
+    private bool SaveDraft(string? text)
     {
-        if (!_hasDocument || text == null) return;
+        if (!_hasDocument || text == null) return false;
         _lastText = text; // in Edit mode nothing else brings the text here
-        if (!_dirty || _draftKey == null) return;
-        try { Recovery.Default.Save(_draftKey, _path, text); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        _lastTextTime = DateTime.UtcNow;
+        if (!_dirty || _draftKey == null) return false;
+        try { Recovery.Default.Save(_draftKey, _path, text); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    private static void MoveDraft(string from, string to)
+    private static void MoveDrafts(string from, string to)
     {
         try { Recovery.Default.Move(from, to); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -715,15 +850,25 @@ internal sealed class MainForm : Form
         if (_draftKey != null) Recovery.Default.Delete(_draftKey);
     }
 
-    private void OfferDraft(bool restore)
+    // Offers the newest draft left for the open file, or puts the one in restoreKey in the document.
+    private void OfferDraft(string? restoreKey = null)
     {
-        if (_draftKey == null || Recovery.Default.Find(_draftKey) is not { } draft) return;
-        if (_path != null && Normalize(draft.Text) == _diskText) { DropDraft(); return; }
+        IEnumerable<Draft> found = restoreKey != null ? (Recovery.Default.Find(restoreKey) is { } one ? [one] : [])
+            : _path != null ? Recovery.Default.FindFor(_path) : [];
+        var drafts = new List<Draft>();
+        foreach (var draft in found)
+        {
+            if (draft.Key == _draftKey) continue;
+            if (_path != null && Normalize(draft.Text) == _diskText) Recovery.Default.Delete(draft.Key);
+            else drafts.Add(draft);
+        }
+        if (drafts.Count == 0) { _restoring = null; return; }
         Post(new JsonMessage("recovered")
-            .Str("key", draft.Key)
-            .Str("text", draft.Text)
-            .Str("time", DraftTime(draft.Time))
-            .Bool("restore", restore));
+            .Str("key", drafts[0].Key)
+            .Str("text", drafts[0].Text)
+            .Str("time", DraftTime(drafts[0].Time))
+            .Num("more", drafts.Count - 1)
+            .Bool("restore", restoreKey != null));
     }
 
     private void SendDrafts() =>
@@ -756,38 +901,37 @@ internal sealed class MainForm : Form
         return "(empty)";
     }
 
-    private void OnDraftAction(string action, string? key)
+    private void OnDraftAction(string action, string? key, long docId)
     {
-        if (!Recovery.IsKey(key)) return;
-        if (action == "discard")
+        if (!Recovery.IsKey(key) || key == _draftKey) return;
+        switch (action)
         {
-            Recovery.Default.Delete(key!);
-            if (!_hasDocument) SendDrafts();
-        }
-        else if (action == "restore")
-        {
-            RestoreDraft(key!);
+            case "discard":
+                if (Recovery.Default.Find(key!) != null) Recovery.Default.Delete(key!); // null: gone, or another window's
+                if (_hasDocument) OfferDraft(); else SendDrafts();
+                break;
+            case "restore":
+                RestoreDraft(key!);
+                break;
+            case "restored":
+                // The text is in the editor: this window keeps it from now on, and the old draft can go.
+                if (docId != _docId) return;
+                _restoring = null;
+                if (Recovery.Default.Find(key!) is not { } draft) return;
+                if (_dirty && !SaveDraft(draft.Text)) return;
+                Recovery.Default.Delete(key!);
+                break;
         }
     }
 
     private void RestoreDraft(string key)
     {
         if (Recovery.Default.Find(key) is not { } draft) { SendDrafts(); return; }
-        RunAfterConfirm(() =>
+        RunAfterConfirm(discard =>
         {
-            if (draft.Path != null && File.Exists(draft.Path)) { LoadFile(draft.Path, restoreDraft: true); return; }
+            if (draft.Path != null && File.Exists(draft.Path)) LoadFile(draft.Path, discard, key);
             // An untitled document, or one whose file is gone: it comes back as a new document.
-            DiscardChanges();
-            _path = null;
-            _hasDocument = true;
-            _format = TextFormat.Default;
-            _diskText = "";
-            _lastText = null;
-            _draftKey = key;
-            Unwatch();
-            UpdateTitle();
-            SendDocument("", MarkdownRenderer.Render(""), reset: true);
-            OfferDraft(restore: true);
+            else ShowUntitled(discard, key);
         });
     }
 
@@ -795,21 +939,56 @@ internal sealed class MainForm : Form
     private void RequestSave(bool saveAs)
     {
         if (!_hasDocument) { _afterSave = null; return; }
-        if (!_pageReady)
-        {
-            // The page is gone and may not come back: save the last text it sent.
-            var after = _afterSave;
-            _afterSave = null;
-            if (_lastText == null) return;
-            OnSave(_lastText, saveAs, 0);
-            if (!_dirty) after?.Invoke();
-            return;
-        }
+        _saving = saveAs;
+        if (!_docShown || _unresponsive) { OfferSaveCopy(); return; }
         Post(new JsonMessage("command").Str("name", saveAs ? "saveAs" : "save"));
+        _saveTimer.Stop();
+        _saveTimer.Start();
+    }
+
+    private void SaveAnswered()
+    {
+        _saving = null;
+        _saveTimer.Stop();
+        _copyDialog?.BoundDialog?.Close();
+    }
+
+    // The page didn't answer a save: it's hung, or it died. The newest text it sent can be saved instead.
+    private void OfferSaveCopy()
+    {
+        if (_saving is not { } saveAs || _copyDialog != null) return;
+        var useCopy = new TaskDialogButton("Save this copy");
+        var wait = new TaskDialogButton("Keep waiting");
+        var page = new TaskDialogPage
+        {
+            Caption = AppName,
+            Heading = "The editor isn't responding",
+            Text = _lastText == null
+                ? "Your changes haven't been saved, and Leaf has no copy of them. The file on disk is as it was."
+                : $"Your changes haven't been saved. Leaf has a copy of your text from {DraftTime(_lastTextTime)}: anything typed after that isn't in it.",
+            Buttons = { TaskDialogButton.Cancel },
+            Icon = TaskDialogIcon.Warning,
+        };
+        if (_docShown) page.Buttons.Insert(0, wait);
+        if (_lastText != null) page.Buttons.Insert(0, useCopy);
+        _saveTimer.Stop();
+        _copyDialog = page;
+        var result = TaskDialog.ShowDialog(this, page);
+        _copyDialog = null;
+        if (_saving == null) return; // the page answered in the meantime
+        if (result == wait) { _saveTimer.Start(); return; }
+
+        var after = _afterSave;
+        _afterSave = null;
+        SaveAnswered();
+        if (result != useCopy || _lastText == null) return;
+        OnSave(_lastText, saveAs, 0);
+        if (!_dirty) after?.Invoke(false);
     }
 
     private void OnSave(string text, bool saveAs, long gen)
     {
+        SaveAnswered();
         string? target = _path;
         if (saveAs || target == null)
         {
@@ -832,13 +1011,12 @@ internal sealed class MainForm : Form
         bool moved = !string.Equals(target, _path, StringComparison.OrdinalIgnoreCase);
         _diskText = Normalize(text);
         _lastText = text;
+        _lastTextTime = DateTime.UtcNow;
         _dirty = false;
         DropDraft();
         if (moved)
         {
             _path = target;
-            _draftKey = Recovery.KeyFor(target);
-            DropDraft();
             Watch(target);
         }
         UpdateTitle();
@@ -861,6 +1039,7 @@ internal sealed class MainForm : Form
         var after = _afterSave;
         _afterSave = null;
         if (after != null) RunAfterConfirm(after);
+        else if (!_dirty) OfferDraft(); // still unanswered: whatever is saved now doesn't include it
     }
 
     private void SetFormat(string? encoding, string? eol)
@@ -995,17 +1174,8 @@ internal sealed class MainForm : Form
 
         string text = Normalize(loaded.Text);
         if (text == _diskText) return; // our own save, or a write that changed nothing
-        if (_dirty)
-        {
-            Post(new JsonMessage("conflict"));
-            return;
-        }
-        var rendered = MarkdownRenderer.Render(loaded.Text);
-        _diskText = text;
-        _lastText = null;
-        _format = loaded.Format;
-        SendDocument(loaded.Text, rendered, reset: false);
-        OfferDraft(restore: false);
+        if (_dirty) { Post(new JsonMessage("conflict")); return; }
+        ShowDiskText(loaded, discard: false, ifDirty: () => Post(new JsonMessage("conflict")));
     }
 
     // ---- Folder tree -------------------------------------------------------------------------
@@ -1048,7 +1218,7 @@ internal sealed class MainForm : Form
                     if (op == "newFolder") Directory.CreateDirectory(target);
                     else File.WriteAllBytes(target, []);
                     Post(new JsonMessage("fsDone").Str("dir", path).Str("path", target));
-                    if (op == "newFile") RunAfterConfirm(() => { if (LoadFile(target)) Post(new JsonMessage("command").Str("name", "edit")); });
+                    if (op == "newFile") RunAfterConfirm(discard => LoadFile(target, discard, then: () => Post(new JsonMessage("command").Str("name", "edit"))));
                     break;
                 }
                 case "rename":
@@ -1064,11 +1234,8 @@ internal sealed class MainForm : Form
                         return;
                     }
                     if (isDir) Directory.Move(path, target);
-                    else
-                    {
-                        File.Move(path, target);
-                        MoveDraft(path, target);
-                    }
+                    else File.Move(path, target);
+                    MoveDrafts(path, target);
 
                     // Follow the open document if it was renamed or is inside a renamed folder.
                     if (_path != null)
@@ -1079,15 +1246,12 @@ internal sealed class MainForm : Form
                             moved = target + _path[path.Length..];
                         if (moved != null)
                         {
-                            if (isDir) MoveDraft(_path, moved);
                             _path = moved;
-                            _draftKey = Recovery.KeyFor(moved);
                             Watch(moved);
                             UpdateTitle();
                             AppSettings.AddRecent(moved);
                             SendRecent();
                             Post(new JsonMessage("moved").Str("path", _path).Str("name", Path.GetFileName(_path)).Str("dir", Path.GetDirectoryName(_path)));
-                            if (!_dirty) OfferDraft(restore: false); // the offer on screen is for the old name
                         }
                     }
                     Post(new JsonMessage("fsDone").Str("dir", parent).Str("path", target).Str("from", path));
@@ -1115,7 +1279,7 @@ internal sealed class MainForm : Form
                     if (_path != null && (string.Equals(_path, path, StringComparison.OrdinalIgnoreCase) ||
                         (isDir && _path.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))))
                     {
-                        _lastText ??= _diskText;
+                        if (_lastText == null) (_lastText, _lastTextTime) = (_diskText, DateTime.UtcNow);
                         _diskText = null;
                         Post(new JsonMessage("deleted"));
                     }
@@ -1151,7 +1315,7 @@ internal sealed class MainForm : Form
         try
         {
             byte[] data = Convert.FromBase64String(base64);
-            Post(new JsonMessage("insert").Str("text", Attachments.SavePasted(_path, data, mime, DateTime.Now)));
+            Post(new JsonMessage("insert").Num("doc", _docId).Str("text", Attachments.SavePasted(_path, data, mime, DateTime.Now)));
         }
         catch (FormatException) { }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1190,7 +1354,7 @@ internal sealed class MainForm : Form
                 Toast("Could not copy " + Path.GetFileName(file) + ": " + ex.Message, error: true);
             }
         }
-        if (sb.Length > 0) Post(new JsonMessage("insert").Str("text", sb.ToString()));
+        if (sb.Length > 0) Post(new JsonMessage("insert").Num("doc", _docId).Str("text", sb.ToString()));
     }
 
     private void InsertImageFromDialog()
@@ -1207,7 +1371,7 @@ internal sealed class MainForm : Form
         try
         {
             string text = string.Join("\n", dlg.FileNames.Select(f => Attachments.ForDroppedFile(_path, f)));
-            Post(new JsonMessage("insert").Str("text", text));
+            Post(new JsonMessage("insert").Num("doc", _docId).Str("text", text));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

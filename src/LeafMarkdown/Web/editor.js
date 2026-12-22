@@ -524,7 +524,8 @@
               if (!item) return false;
               event.preventDefault();
               const file = item.getAsFile();
-              if (file) file.arrayBuffer().then(buf => post({ type: 'pasteImage', mime: file.type, data: toBase64(buf) }));
+              const doc = opts.docId(); // the one it was pasted in, even if another is open by then
+              if (file) file.arrayBuffer().then(buf => post({ type: 'pasteImage', doc, mime: file.type, data: toBase64(buf) }));
               return true;
             },
             drop(event, v) {
@@ -533,7 +534,7 @@
               event.preventDefault();
               const pos = v.posAtCoords({ x: event.clientX, y: event.clientY });
               if (pos != null) v.dispatch({ selection: { anchor: pos } });
-              window.chrome.webview.postMessageWithAdditionalObjects({ type: 'drop', target: 'editor' }, files);
+              window.chrome.webview.postMessageWithAdditionalObjects({ type: 'drop', target: 'editor', doc: opts.docId() }, files);
               return true;
             },
           }),

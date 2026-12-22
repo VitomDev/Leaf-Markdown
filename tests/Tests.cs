@@ -409,9 +409,8 @@ Test("Emoji shortcodes become emoji, but not in code or smileys", () =>
 Test("Recovery keeps, finds and deletes a draft", () => InTempDir(dir =>
 {
     var recovery = new Recovery(dir);
-    string key = Recovery.KeyFor(@"C:\Docs\Notes.md");
-    Equal(key, Recovery.KeyFor(@"c:\docs\notes.MD"), "key ignores case");
-    Check(Recovery.IsKey(key) && Recovery.IsKey(Recovery.NewUntitledKey()), "keys are valid");
+    string key = Recovery.NewKey();
+    Check(Recovery.IsKey(key) && Recovery.IsKey("f-0123456789abcdef0123"), "keys are valid");
     Check(!Recovery.IsKey(@"..\evil") && !Recovery.IsKey("f-xyz"), "other names are not keys");
 
     recovery.Save(key, @"C:\Docs\Notes.md", "# Draft\n\nText ünïcode");
@@ -430,7 +429,7 @@ Test("Recovery skips drafts of windows that are still open", () => InTempDir(dir
 {
     var recovery = new Recovery(dir);
     var other = new Recovery.Owner(4242, 1234);
-    string open = Recovery.NewUntitledKey(), lost = Recovery.NewUntitledKey(), mine = Recovery.NewUntitledKey();
+    string open = Recovery.NewKey(), lost = Recovery.NewKey(), mine = Recovery.NewKey();
     recovery.Save(open, null, "still open", other);
     recovery.Save(lost, null, "lost", new Recovery.Owner(4243, 99));
     recovery.Save(mine, null, "this window");
@@ -443,37 +442,39 @@ Test("Recovery skips drafts of windows that are still open", () => InTempDir(dir
     Check(list.All(d => d.Key != open), "the open window's draft is not listed");
 }));
 
-Test("Recovery moves a draft when its file is renamed", () => InTempDir(dir =>
+Test("Recovery finds every draft of a file, whichever window or version left it", () => InTempDir(dir =>
 {
     var recovery = new Recovery(dir);
-    const string a = @"C:\Docs\a.md", b = @"C:\Docs\b.md";
-    recovery.Move(a, b, _ => false);
-    Equal(0, recovery.List(_ => false).Count, "nothing to move");
+    var open = new Recovery.Owner(4242, 1234);
+    bool Alive(Recovery.Owner o) => o == open;
+    // As 2.0.1 wrote it: the key is a hash of the path.
+    File.WriteAllText(Path.Combine(dir, "f-0123456789abcdef0123.json"),
+        "{\"path\":\"C:\\\\Docs\\\\a.md\",\"time\":\"2026-11-01T10:00:00Z\",\"pid\":4243,\"started\":99,\"text\":\"from 2.0.1\"}");
+    recovery.Save(Recovery.NewKey(), @"C:\docs\A.md", "newer", new Recovery.Owner(4244, 1));
+    string live = Recovery.NewKey();
+    recovery.Save(live, @"C:\Docs\a.md", "another window's", open);
+    recovery.Save(Recovery.NewKey(), @"C:\Docs\b.md", "another file", new Recovery.Owner(4244, 1));
 
-    recovery.Save(Recovery.KeyFor(a), a, "from a", time: new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc));
-    recovery.Save(Recovery.KeyFor(b), b, "from an older b");
-    recovery.Move(a, b, _ => false);
-    Check(recovery.Find(Recovery.KeyFor(a), _ => false) == null, "old name has none");
-    var moved = recovery.Find(Recovery.KeyFor(b), _ => false);
-    Equal("from a", moved?.Text, "text");
-    Equal(b, moved?.Path, "path");
-    Equal(1, moved!.Time.ToUniversalTime().Day, "time kept");
-    Check(recovery.List(_ => false).Any(d => d.Path == null && d.Text == "from an older b"), "the other draft survives");
-
-    recovery.Move(b, @"C:\Docs\B.md", _ => false);
-    Equal(@"C:\Docs\B.md", recovery.Find(Recovery.KeyFor(b), _ => false)?.Path, "only the case changes");
-    recovery.Save(Recovery.KeyFor(a), a, "other window", new Recovery.Owner(4242, 1));
-    recovery.Move(a, @"C:\Docs\c.md", _ => true);
-    Check(recovery.Find(Recovery.KeyFor(a), _ => false) != null, "another window's draft is left alone");
+    Equal("newer,from 2.0.1", string.Join(",", recovery.FindFor(@"C:\Docs\a.md", Alive).Select(d => d.Text)), "newest first, even over 30 days old");
+    recovery.Move(@"C:\Docs\a.md", @"C:\Docs\c.md", Alive);
+    Equal("newer,from 2.0.1", string.Join(",", recovery.FindFor(@"C:\Docs\c.md", Alive).Select(d => d.Text)), "both follow a rename");
+    recovery.Move(@"C:\Docs", @"C:\Notes", Alive);
+    Equal(2, recovery.FindFor(@"C:\Notes\c.md", Alive).Count, "and a folder's");
+    Equal(1, recovery.FindFor(@"C:\Notes\b.md", Alive).Count, "with its other files");
+    Equal(2026, recovery.FindFor(@"C:\Notes\c.md", Alive)[1].Time.Year, "time");
+    Equal(new Recovery.Owner(4243, 99), recovery.FindFor(@"C:\Notes\c.md", Alive)[1].Owner, "owner kept");
+    Equal(@"C:\Docs\a.md", recovery.Find(live, _ => false)?.Path, "the open window's is left alone");
 }));
 
 Test("Recovery deletes old drafts and ignores broken files", () => InTempDir(dir =>
 {
     var recovery = new Recovery(dir);
-    string old = Recovery.NewUntitledKey();
-    recovery.Save(old, null, "old");
-    File.SetLastWriteTimeUtc(Path.Combine(dir, old + ".json"), DateTime.UtcNow - Recovery.MaxAge - TimeSpan.FromDays(1));
-    string broken = Recovery.NewUntitledKey();
+    string old = Recovery.NewKey();
+    var gone = new Recovery.Owner(4243, 99);
+    recovery.Save(old, null, "old", gone, DateTime.UtcNow - Recovery.MaxAge - TimeSpan.FromDays(1));
+    Equal(0, recovery.List(o => o == gone).Count, "an open window's");
+    Check(File.Exists(Path.Combine(dir, old + ".json")), "is never deleted, however old");
+    string broken = Recovery.NewKey();
     File.WriteAllText(Path.Combine(dir, broken + ".json"), "{ not json");
 
     Equal(0, recovery.List(_ => false).Count, "nothing listed");

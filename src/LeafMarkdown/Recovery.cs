@@ -1,22 +1,23 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace LeafMarkdown;
 
 // A copy of a document's unsaved changes, so a crash, a power cut or a killed process doesn't lose them.
-internal sealed record Draft(string Key, string? Path, string Text, DateTime Time);
+internal sealed record Draft(string Key, string? Path, string Text, DateTime Time, Recovery.Owner Owner);
 
 // Unsaved changes are kept in %LOCALAPPDATA%\LeafMarkdown\Recovery while a document is dirty, one
-// JSON file per document: {"path", "time", "pid", "started", "text"}. The file is deleted once the
-// changes are saved or dropped, so whatever is left there was lost by a window that didn't close
-// normally. A draft whose window is still open (same process id and start time) belongs to that
-// window and is left alone.
+// JSON file per window and document: {"path", "time", "pid", "started", "text"}. The file is deleted
+// once the changes are saved or dropped, so whatever is left there was lost by a window that didn't
+// close normally. A draft whose window is still open (same process id and start time) belongs to that
+// window and is left alone. A window never writes over a draft it didn't create.
 internal sealed partial class Recovery(string folder)
 {
     public static readonly TimeSpan MaxAge = TimeSpan.FromDays(30);
+
+    // JSON writes some characters as six bytes (\u003C), so a draft can be much bigger than its document.
+    private const long MaxDraftSize = DocumentFile.MaxFileSize * 8;
 
     public static Recovery Default { get; } = new(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LeafMarkdown", "Recovery"));
@@ -25,11 +26,9 @@ internal sealed partial class Recovery(string folder)
 
     public static Owner Self { get; } = new(Environment.ProcessId, StartTicks(Process.GetCurrentProcess()));
 
-    // Keys: "f-" + a hash of the file's path, or "u-" + random for an untitled document.
-    public static string KeyFor(string path) =>
-        "f-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path.ToUpperInvariant())))[..20].ToLowerInvariant();
-
-    public static string NewUntitledKey() => "u-" + Guid.NewGuid().ToString("N")[..20];
+    // Keys are "u-" + random. Up to 2.0.1 a saved file's was "f-" + a hash of its path, shared by every
+    // window with that file open; those drafts are still found, by the path inside.
+    public static string NewKey() => "u-" + Guid.NewGuid().ToString("N")[..20];
 
     public static bool IsKey(string? key) => key != null && KeyPattern().IsMatch(key);
 
@@ -66,23 +65,41 @@ internal sealed partial class Recovery(string folder)
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    // The document was renamed: its draft, if it has one, goes with it. A draft already kept for the
-    // new name belongs to a file that is gone, and stays as an untitled document's.
+    // A file, or a folder with files in it, was renamed: the drafts for them follow. Those of other
+    // open windows are left alone.
     public void Move(string oldPath, string newPath, Func<Owner, bool>? isAlive = null)
     {
-        string from = KeyFor(oldPath), to = KeyFor(newPath);
-        if (Find(from, isAlive) is not { } draft) return;
-        if (from != to && Find(to, isAlive) is { } other) Save(NewUntitledKey(), null, other.Text, time: other.Time);
-        Save(to, newPath, draft.Text, time: draft.Time);
-        if (from != to) Delete(from);
+        foreach (var draft in ReadAll(isAlive))
+        {
+            if (draft.Path == null) continue;
+            if (string.Equals(draft.Path, oldPath, StringComparison.OrdinalIgnoreCase))
+                Save(draft.Key, newPath, draft.Text, draft.Owner, draft.Time);
+            else if (draft.Path.StartsWith(oldPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                Save(draft.Key, newPath + draft.Path[oldPath.Length..], draft.Text, draft.Owner, draft.Time);
+        }
     }
+
+    // The drafts for a file that no other open window owns, newest first.
+    public IReadOnlyList<Draft> FindFor(string path, Func<Owner, bool>? isAlive = null) =>
+        ReadAll(isAlive).Where(d => string.Equals(d.Path, path, StringComparison.OrdinalIgnoreCase)).ToList();
 
     // The draft for key, unless another open window is still working on it.
     public Draft? Find(string key, Func<Owner, bool>? isAlive = null) =>
         IsKey(key) ? Read(FileFor(key), isAlive ?? IsAlive) : null;
 
-    // Every draft no open window owns, newest first. Drafts older than MaxAge are deleted.
+    // Every draft no other open window owns, newest first. Drafts older than MaxAge are deleted.
     public IReadOnlyList<Draft> List(Func<Owner, bool>? isAlive = null)
+    {
+        var drafts = new List<Draft>();
+        foreach (var draft in ReadAll(isAlive))
+        {
+            if (draft.Owner != Self && DateTime.UtcNow - draft.Time.ToUniversalTime() > MaxAge) Delete(draft.Key);
+            else drafts.Add(draft);
+        }
+        return drafts;
+    }
+
+    private List<Draft> ReadAll(Func<Owner, bool>? isAlive)
     {
         var drafts = new List<Draft>();
         if (!Directory.Exists(folder)) return drafts;
@@ -91,15 +108,7 @@ internal sealed partial class Recovery(string folder)
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return drafts; }
 
         foreach (string file in files)
-        {
-            if (!IsKey(Path.GetFileNameWithoutExtension(file))) continue;
-            try
-            {
-                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > MaxAge) { File.Delete(file); continue; }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
-            if (Read(file, isAlive ?? IsAlive) is { } draft) drafts.Add(draft);
-        }
+            if (IsKey(Path.GetFileNameWithoutExtension(file)) && Read(file, isAlive ?? IsAlive) is { } draft) drafts.Add(draft);
         drafts.Sort((a, b) => b.Time.CompareTo(a.Time));
         return drafts;
     }
@@ -108,14 +117,14 @@ internal sealed partial class Recovery(string folder)
     {
         try
         {
-            if (!File.Exists(file) || new FileInfo(file).Length > DocumentFile.MaxFileSize * 2) return null;
+            if (!File.Exists(file) || new FileInfo(file).Length > MaxDraftSize) return null;
             using var json = JsonDocument.Parse(File.ReadAllBytes(file));
             var root = json.RootElement;
             var owner = new Owner(root.GetProperty("pid").GetInt32(), root.GetProperty("started").GetInt64());
             if (owner != Self && isAlive(owner)) return null;
             string? path = root.GetProperty("path").ValueKind == JsonValueKind.String ? root.GetProperty("path").GetString() : null;
             return new Draft(Path.GetFileNameWithoutExtension(file), path,
-                root.GetProperty("text").GetString() ?? "", root.GetProperty("time").GetDateTime());
+                root.GetProperty("text").GetString() ?? "", root.GetProperty("time").GetDateTime(), owner);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
                                    or KeyNotFoundException or InvalidOperationException or FormatException)

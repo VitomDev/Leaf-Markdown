@@ -53,6 +53,7 @@
     renderPending: false,
     renderWaiters: [],
     previewStale: false,
+    tooLarge: false,        // the preview is only a note: too big to render
     plain: false,           // the preview shows the source: the document couldn't be rendered
     scrollLeader: 'editor',
     anchors: null,
@@ -256,24 +257,46 @@
     updateStatusFormat();
   }
 
+  // The host moves on to the new document only when it's told that the page has: with changes it
+  // didn't know about, typed while it was reading the file, the page keeps the current one.
   function onDoc(msg) {
+    if (state.hasDoc && (msg.over !== state.docId || (state.dirty && !msg.discard))) {
+      post({ type: 'refused', id: msg.id });
+      return;
+    }
+    if (state.editor) {
+      const { savedDoc } = state;
+      state.savedDoc = null; // or the new text would count as a change
+      try { state.editor.setText(msg.text, !msg.reset); }
+      catch (e) {
+        console.error(e);
+        state.savedDoc = savedDoc;
+        post({ type: 'refused', id: msg.id, failed: true });
+        return;
+      }
+      state.savedDoc = state.editor.doc;
+    }
     state.hasDoc = true;
     state.docId = msg.id;
+    post({ type: 'shown', id: msg.id });
     ui.start.hidden = true;
     ui.content.hidden = false;
     setDocInfo(msg);
     state.text = msg.text;
+    state.tooLarge = msg.tooLarge;
     state.forcedDirty = msg.dirty; // unsaved changes put back after the page restarted
     clearTimeout(backupTimer);
     backupTimer = 0;
     hideBanner();
-    if (state.editor) {
-      state.savedDoc = null; // or the new text would count as a change
-      state.editor.setText(msg.text, !msg.reset);
-      state.savedDoc = state.editor.doc;
-    }
     updateDirty(true);
-    renderPreview(msg.html, msg.reset);
+    // Whatever happens to the preview, the rest of the page must move on to this document.
+    try { renderPreview(msg.html, msg.reset); }
+    catch (e) {
+      console.error(e);
+      ui.content.replaceChildren();
+      state.tooLarge = true;
+      toast('The preview could not be shown.', { error: true });
+    }
     if (msg.reset) state.plain = false;
     notePlain(msg.plain);
     state.shownSeq = state.renderSeq;
@@ -399,12 +422,15 @@
     ui.modes.querySelectorAll('button').forEach(b => { b.disabled = !on; });
   }
 
+  let modeTurn = 0;
   async function setMode(mode, { keepSetting = false } = {}) {
     if (!state.hasDoc && mode !== 'read') return;
+    const turn = ++modeTurn;
     const wasEditing = state.mode !== 'read';
     if (mode !== 'read') {
       try { await ensureEditor(); }
       catch { toast('The editor could not be loaded.', { error: true }); return; }
+      if (turn !== modeTurn) return; // another mode was set while the editor loaded
     }
     const leaving = state.mode;
     state.mode = mode;
@@ -473,6 +499,7 @@
             lineNumbers: settings.lineNumbers,
             spellcheck: settings.spell,
             post,
+            docId: () => state.docId,
             onChange: onEditorChange,
             onCursor: () => { if (!cursorQueued) { cursorQueued = true; requestAnimationFrame(updateCursor); } },
             onFormatTable: formatTable,
@@ -491,8 +518,8 @@
   }
 
   function onEditorChange(external) {
+    if (external) return; // onDoc does the rest
     updateDirty();
-    if (external) return;
     scheduleRender();
     scheduleWords();
     scheduleBackup();
@@ -513,24 +540,33 @@
     }, Math.max(0, Math.min(1500, backupSince + 10000 - now)));
   }
 
-  async function restoreText(text) {
+  // The host deletes the draft only when it's told that its text is in the editor.
+  async function restoreDraft(msg) {
+    const docId = state.docId;
     if (state.mode === 'read') await setMode(settings.lastEdit || 'split', { keepSetting: true });
-    else await ensureEditor().catch(() => null);
-    if (!state.editor) return false;
-    state.editor.replaceAll(text);
+    await ensureEditor().catch(() => null);
+    if (state.docId !== docId) return; // another document is open now: the draft stays for the next time
+    if (state.editor) state.editor.replaceAll(msg.text);
+    if (!state.editor || state.editor.getText() !== msg.text.replace(/\r\n?/g, '\n')) {
+      offerDraft(msg);
+      return;
+    }
     state.editor.focus();
-    return true;
+    post({ type: 'draft', action: 'restored', key: msg.key });
+    toast('Your unsaved changes are back. Save them to keep them.');
   }
 
   // Changes a window that didn't close normally left for this document.
   function onRecovered(msg) {
-    if (msg.restore) {
-      restoreText(msg.text).then(ok => { if (ok) toast('Your unsaved changes are back. Save them to keep them.'); });
-      return;
-    }
-    showBanner(`This file has changes from ${msg.time} that were never saved.`, [
+    if (msg.restore) restoreDraft(msg);
+    else offerDraft(msg);
+  }
+
+  function offerDraft(msg) {
+    const more = msg.more ? ` There ${msg.more === 1 ? 'is 1 older copy' : `are ${msg.more} older copies`} too.` : '';
+    showBanner(`This file has changes from ${msg.time} that were never saved.` + more, [
       { label: 'Discard', run: () => post({ type: 'draft', action: 'discard', key: msg.key }) },
-      { label: 'Restore', primary: true, run: () => restoreText(msg.text) },
+      { label: 'Restore', primary: true, run: () => restoreDraft(msg) },
     ]);
   }
 
@@ -558,6 +594,7 @@
   function onRender(msg) {
     if (msg.seq < state.shownSeq) return;
     state.shownSeq = msg.seq;
+    state.tooLarge = msg.tooLarge;
     renderPreview(msg.html, false);
     notePlain(msg.plain);
     if (state.mode === 'split' && settings.sync && state.scrollLeader === 'editor' && state.editor)
@@ -567,7 +604,17 @@
     waiters.forEach(w => w.resolve());
   }
 
-  // Resolves once the preview shows the current text (before printing or exporting).
+  // Before printing or exporting: true once the preview shows the current text.
+  async function readyToExport() {
+    if (!state.hasDoc) return false;
+    const docId = state.docId;
+    await flushRender();
+    if (state.docId !== docId) { toast('The document changed. Try again.', { error: true }); return false; }
+    if (state.tooLarge) { toast('This document is too large to print or export.', { error: true }); return false; }
+    return true;
+  }
+
+  // Resolves once the preview shows the current text, or another document is open.
   function flushRender() {
     if (!state.previewStale && !state.renderPending && state.shownSeq === state.renderSeq) return Promise.resolve();
     requestRender();
@@ -1420,15 +1467,11 @@
   }
 
   async function print() {
-    if (!state.hasDoc) return;
-    await flushRender();
-    post({ type: 'cmd', name: 'print' });
+    if (await readyToExport()) post({ type: 'cmd', name: 'print' });
   }
 
   async function exportPdf() {
-    if (!state.hasDoc) return;
-    await flushRender();
-    post({ type: 'cmd', name: 'exportPdf' });
+    if (await readyToExport()) post({ type: 'cmd', name: 'exportPdf' });
   }
 
   // Opened from disk, "//server/x.png" and "file:" are network or local paths. Images of the document
@@ -1450,8 +1493,7 @@
   }
 
   async function exportHtml() {
-    if (!state.hasDoc) return;
-    await flushRender();
+    if (!await readyToExport()) return;
     const clone = ui.content.cloneNode(true);
     clone.querySelectorAll('[data-line]').forEach(e => e.removeAttribute('data-line'));
     clone.querySelectorAll('img[data-lf-src]').forEach(img => {
@@ -1608,6 +1650,7 @@
         break;
       case 'recovered': onRecovered(msg); break;
       case 'doc': onDoc(msg); break;
+      case 'ping': post({ type: 'pong' }); break;
       case 'render': onRender(msg); break;
       case 'saved': onSaved(msg); break;
       case 'command': onCommand(msg.name); break;
@@ -1638,7 +1681,7 @@
         toast(`Exported to ${msg.name}` + (msg.note ? ' ' + msg.note : ''), { action: { label: 'Open', run: () => post({ type: 'cmd', name: 'openExport', path: msg.path }) } });
         break;
       case 'insert':
-        if (state.editor && state.mode !== 'read') state.editor.insert(msg.text);
+        if (state.editor && state.mode !== 'read' && msg.doc === state.docId) state.editor.insert(msg.text);
         break;
       case 'replaceLines':
         if (!state.editor || !tableSent || msg.doc !== state.docId) break;
