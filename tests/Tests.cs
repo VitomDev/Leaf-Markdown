@@ -370,6 +370,20 @@ Test("HTML export leaves out and names images too big to embed", () => InTempDir
     Check(html.Contains("<img src=\"\" alt=\"b\">") && !html.Contains("big.png") && html.Contains("data:image/png"), "left out");
 }));
 
+Test("A document too large to preview becomes a note", () =>
+{
+    // One quote mark is six characters of HTML, so the size of the document says little.
+    string text = new string('"', 1000);
+    Check(!MarkdownRenderer.Render(text).TooLarge, "fits");
+    var note = MarkdownRenderer.Render(text, maxHtml: 2000);
+    Check(note.TooLarge && !note.PlainText && note.Html.Contains("too large") && note.Html.Length < 500, "note");
+    string deep = new string('>', 200) + " " + text;
+    Check(MarkdownRenderer.Render(deep).PlainText, "plain text fits");
+    note = MarkdownRenderer.Render(deep, maxHtml: 2000);
+    Check(note.TooLarge && !note.PlainText, "plain text fallback too");
+    Check(MarkdownRenderer.MaxHtml < 166_666_666, "fits in a message");
+});
+
 // ---------- Messages to the page ----------
 
 Test("JsonMessage escapes text and embeds stored settings", () =>
