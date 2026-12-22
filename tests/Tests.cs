@@ -297,6 +297,23 @@ Test("Resolve keeps network paths inside the document's folder only", () =>
     Equal(@"C:\notes\a b.png", LocalFiles.Resolve("a%20b.png", @"C:\notes\doc.md"), "escaped");
     Equal(null, LocalFiles.Resolve(@"\\evil\share\x.png", @"C:\notes\doc.md"), "foreign UNC");
     Equal(@"\\srv\share\img\x.png", LocalFiles.Resolve("img/x.png", @"\\srv\share\doc.md"), "UNC document");
+    Equal(@"\\srv\share\notes\b.md", LocalFiles.Resolve(@"\\srv\share\notes\b.md", @"\\srv\share\notes\doc.md"), "UNC document, full path");
+    Equal(null, LocalFiles.Resolve(@"\\evil\share\x.png", @"\\srv\share\doc.md"), "foreign UNC from a UNC document");
+});
+
+Test("Resolve rejects every other way to write a network path", () =>
+{
+    foreach (string doc in new[] { @"C:\notes\doc.md", @"\\srv\share\doc.md" })
+        foreach (string reference in new[]
+        {
+            @"\%3F%3F\UNC\evil\share\x.png", @"\\%3F\UNC\evil\share\x.png",
+            @"\\.\UNC\evil\share\x.png", "//evil/share/x.png", @"/\evil/share/x.png", "/\t/evil/share/x.png", "%5C%5Cevil%5Cshare%5Cx.png",
+            "file://evil/share/x.png", "file:////evil/share/x.png", @"\\.\pipe\x.png", @"\%3F%3F\C:\x.png",
+        })
+            Equal(null, LocalFiles.Resolve(reference, doc), reference + " from " + doc);
+    Equal(@"D:\pics\a.png", LocalFiles.Resolve(@"D:\pics\a.png", @"C:\notes\doc.md"), "another drive");
+    Equal(@"C:\img\a.png", LocalFiles.Resolve("../img/a.png", @"C:\notes\doc.md"), "parent folder");
+    Equal(@"D:\pics\a.png", LocalFiles.Resolve("file:///D:/pics/a.png", @"C:\notes\doc.md"), "file: URL");
 });
 
 // ---------- Export ----------

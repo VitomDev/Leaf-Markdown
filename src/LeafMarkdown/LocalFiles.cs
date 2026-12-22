@@ -24,12 +24,13 @@ internal static class LocalFiles
     public static string? ImageMimeType(string path) =>
         ImageTypes.GetValueOrDefault(Path.GetExtension(path));
 
-    // Network paths (\\server\share) are rejected unless they're inside the document's own folder:
-    // otherwise a document could make Windows connect to an arbitrary SMB server and leak NTLM credentials.
+    // Only paths on a drive letter, or inside the document's own folder (which may be on a network
+    // share), are accepted. Anything else (\\server\share, or a device path such as \??\UNC\server\share)
+    // could make Windows connect to an arbitrary SMB server and leak NTLM credentials.
     public static string? Resolve(string reference, string documentPath)
     {
         string baseDir = Path.GetDirectoryName(documentPath)!;
-        string s = reference.Trim();
+        string s = Clean(reference);
 
         try
         {
@@ -51,8 +52,7 @@ internal static class LocalFiles
                 ? Path.GetFullPath(s)
                 : Path.GetFullPath(Path.Combine(baseDir, s.TrimStart('/', '\\')));
 
-            if (IsNetworkPath(full) && !IsInside(full, baseDir)) return null;
-            return full;
+            return IsOnDrive(full) || IsInside(full, baseDir) ? full : null;
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or UriFormatException)
         {
@@ -60,8 +60,12 @@ internal static class LocalFiles
         }
     }
 
-    private static bool IsNetworkPath(string path) =>
-        path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal);
+    // Browsers ignore tabs and line breaks inside a URL, so "/<tab>/server/share" is a network path to them.
+    public static string Clean(string reference) =>
+        reference.Replace("\t", "").Replace("\n", "").Replace("\r", "").Trim();
+
+    private static bool IsOnDrive(string path) =>
+        path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] == '\\';
 
     private static bool IsInside(string path, string dir) =>
         path.StartsWith(Path.TrimEndingDirectorySeparator(dir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
