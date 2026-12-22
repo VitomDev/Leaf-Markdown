@@ -1441,18 +1441,25 @@
 
   // ---- Save, print, export -----------------------------------------------------------------
 
-  function save(saveAs) {
+  // req: the host's number for the save, when it's the one asking.
+  function save(saveAs, req) {
     if (!state.hasDoc) return;
     const gen = ++state.saveGen;
     state.pendingSaves.set(gen, state.editor ? state.editor.doc : null);
-    post({ type: 'save', text: currentText(), saveAs, gen });
+    post({ type: 'save', text: currentText(), saveAs, gen, ...(req && { req }) });
   }
 
   function onSaved(msg) {
-    const savedDoc = state.pendingSaves.get(msg.gen);
-    state.pendingSaves.clear();
-    if (state.editor && savedDoc) state.savedDoc = savedDoc;
-    state.forcedDirty = false;
+    if (msg.gen) {
+      const savedDoc = state.pendingSaves.get(msg.gen);
+      state.pendingSaves.clear();
+      if (state.editor && savedDoc) state.savedDoc = savedDoc;
+      state.forcedDirty = false;
+    } else {
+      // Saved from the host's copy while the page didn't answer: what's here may be newer.
+      state.forcedDirty = currentText() !== msg.copy;
+      if (state.editor && !state.forcedDirty) state.savedDoc = state.editor.doc;
+    }
     setDocInfo(msg);
     if (!state.editor) state.text = currentText();
     updateDirty(true);
@@ -1613,10 +1620,10 @@
 
   // ---- Host messages -----------------------------------------------------------------------
 
-  function onCommand(name) {
+  function onCommand(name, req) {
     switch (name) {
-      case 'save': save(false); break;
-      case 'saveAs': save(true); break;
+      case 'save': save(false, req); break;
+      case 'saveAs': save(true, req); break;
       case 'print': print(); break;
       case 'toggleEdit': toggleEdit(); break;
       case 'edit': setMode(settings.lastEdit || 'split'); break;
@@ -1653,7 +1660,7 @@
       case 'ping': post({ type: 'pong' }); break;
       case 'render': onRender(msg); break;
       case 'saved': onSaved(msg); break;
-      case 'command': onCommand(msg.name); break;
+      case 'command': onCommand(msg.name, msg.req); break;
 
       case 'conflict':
         showBanner(`"${state.doc?.name}" was changed by another program.`, [

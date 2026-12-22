@@ -47,6 +47,8 @@ internal sealed class MainForm : Form
     private Action<bool>? _afterSave;
     private TaskDialogPage? _copyDialog;
     private bool? _saving;       // a save the page hasn't answered yet, and whether it's "Save as"
+    private long _saveRequest;   // its number: an answer to an earlier one, already settled, is ignored
+    private Action? _whenShown;  // what was asked for while the page was restarting
     private DateTime _lastTextTime;
     private bool _unresponsive;  // the page didn't answer in time, and nothing has come from it since
     private string? _pendingPath;
@@ -441,6 +443,8 @@ internal sealed class MainForm : Form
             using var json = JsonDocument.Parse(e.WebMessageAsJson);
             var m = json.RootElement;
             type = m.GetProperty("type").GetString();
+            // The user has already saved the copy instead, or given up.
+            if (type == "save" && m.TryGetProperty("req", out var req) && req.GetInt64() != _saveRequest) return;
             // Sent before the page got the document that's open now: its text must not end up in this one.
             if (type is "changed" or "dirty" or "backup" or "save" or "saveDone" or "format" or "pasteImage" or "formatTable" && m.GetProperty("doc").GetInt64() != _docId)
             {
@@ -523,6 +527,7 @@ internal sealed class MainForm : Form
         {
             Post(new JsonMessage("empty"));
             SendDrafts();
+            RunWhenShown();
         }
 
         // What was waiting for the page that went away.
@@ -717,11 +722,11 @@ internal sealed class MainForm : Form
     }
 
     // Sends the document; one of the actions runs when the page has answered: refused gets true if it
-    // couldn't show it, and false if it didn't want to. With the page down neither does, and
-    // OnPageReady sends the document that was open.
+    // couldn't show it, and false if it didn't want to. With the page down that waits until OnPageReady
+    // has put back the document that was open; only the last one asked for is remembered.
     private void ShowDocument((long Id, string Json) message, Action shown, Action<bool> refused)
     {
-        if (!_pageReady || _web == null) return;
+        if (!_pageReady || _web == null) { _whenShown = () => refused(false); return; }
         _sentDocs[message.Id] = (shown, refused);
         try { _web.PostWebMessageAsJson(message.Json); }
         catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or OutOfMemoryException)
@@ -739,6 +744,14 @@ internal sealed class MainForm : Form
         _docId = id;
         _docShown = true;
         sent.Shown();
+        RunWhenShown();
+    }
+
+    private void RunWhenShown()
+    {
+        var action = _whenShown;
+        _whenShown = null;
+        action?.Invoke();
     }
 
     private void SendRecent() =>
@@ -940,8 +953,10 @@ internal sealed class MainForm : Form
     {
         if (!_hasDocument) { _afterSave = null; return; }
         _saving = saveAs;
+        _saveRequest++;
+        // Also when it isn't responding: it answers if it recovers, and that closes the question.
+        if (_docShown) Post(new JsonMessage("command").Str("name", saveAs ? "saveAs" : "save").Num("req", _saveRequest));
         if (!_docShown || _unresponsive) { OfferSaveCopy(); return; }
-        Post(new JsonMessage("command").Str("name", saveAs ? "saveAs" : "save"));
         _saveTimer.Stop();
         _saveTimer.Start();
     }
@@ -973,13 +988,15 @@ internal sealed class MainForm : Form
         if (_lastText != null) page.Buttons.Insert(0, useCopy);
         _saveTimer.Stop();
         _copyDialog = page;
+        long request = _saveRequest;
         var result = TaskDialog.ShowDialog(this, page);
         _copyDialog = null;
-        if (_saving == null) return; // the page answered in the meantime
+        if (_saving == null || _saveRequest != request) return; // the page answered in the meantime
         if (result == wait) { _saveTimer.Start(); return; }
 
         var after = _afterSave;
         _afterSave = null;
+        _saveRequest++;
         SaveAnswered();
         if (result != useCopy || _lastText == null) return;
         OnSave(_lastText, saveAs, 0);
@@ -1024,6 +1041,7 @@ internal sealed class MainForm : Form
         SendRecent();
         Post(new JsonMessage("saved")
             .Num("gen", gen)
+            .Str("copy", gen == 0 ? _diskText : null)
             .Str("path", _path)
             .Str("name", Path.GetFileName(_path))
             .Str("dir", Path.GetDirectoryName(_path))
