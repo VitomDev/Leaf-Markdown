@@ -55,13 +55,14 @@ internal static class Attachments
         $"![{EscapeText(alt)}]({RelativeLink(documentPath, imagePath)})";
 
     // A link destination relative to the document, with forward slashes and the characters that
-    // would end a Markdown link escaped. Falls back to a file: URI on another drive.
+    // would end a Markdown link, or start a query or a fragment, escaped. Falls back to a file: URI
+    // on another drive.
     public static string RelativeLink(string documentPath, string target)
     {
         string docDir = Path.GetDirectoryName(documentPath)!;
         string rel = Path.GetRelativePath(docDir, target);
         if (Path.IsPathFullyQualified(rel)) return new Uri(target).AbsoluteUri;
-        return rel.Replace('\\', '/').Replace("%", "%25").Replace(" ", "%20").Replace("(", "%28").Replace(")", "%29").Replace("<", "%3C").Replace(">", "%3E");
+        return rel.Replace('\\', '/').Replace("%", "%25").Replace("#", "%23").Replace("?", "%3F").Replace(" ", "%20").Replace("(", "%28").Replace(")", "%29").Replace("<", "%3C").Replace(">", "%3E");
     }
 
     private static string EscapeText(string text) => text.Replace("\\", "\\\\").Replace("[", "\\[").Replace("]", "\\]");

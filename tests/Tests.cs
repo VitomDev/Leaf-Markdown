@@ -201,6 +201,15 @@ Test("RelativeLink uses forward slashes and escapes spaces and parentheses", () 
     Equal("file:///D:/pics/a.png", Attachments.RelativeLink(@"C:\notes\doc.md", @"D:\pics\a.png"), "other drive");
 });
 
+Test("RelativeLink escapes # and ? so the link resolves back to the same file", () =>
+{
+    const string doc = @"C:\notes\doc.md";
+    Equal("assets/C%23%20100%25.png", Attachments.RelativeLink(doc, @"C:\notes\assets\C# 100%.png"), "relative");
+    Equal("a%3Fb.png", Attachments.RelativeLink(doc, @"C:\notes\a?b.png"), "question mark");
+    foreach (string file in new[] { @"C:\notes\assets\C# 100%.png", @"C:\img #1\a.png", @"D:\pics\a #1 100%.png" })
+        Equal(file, LocalFiles.Resolve(Attachments.RelativeLink(doc, file), doc), "round trip");
+});
+
 Test("SavePasted writes into assets with a unique name", () => InTempDir(dir =>
 {
     string doc = Path.Combine(dir, "doc.md");
