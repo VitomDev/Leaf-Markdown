@@ -138,6 +138,8 @@
     const remove = [];
     for (let el = walker.nextNode(); el; el = walker.nextNode()) {
       if (BLOCKED.has(el.tagName.toUpperCase())) { remove.push(el); continue; }
+      // An SVG animation can give a link or an image an address nobody has checked.
+      if (/href$/i.test((el.getAttribute('attributeName') || '').trim())) { remove.push(el); continue; }
       for (const attr of [...el.attributes]) {
         const name = attr.name.toLowerCase();
         if (name.startsWith('on') || name === 'srcset' || name === 'srcdoc' || name === 'formaction' ||
@@ -1429,6 +1431,24 @@
     post({ type: 'cmd', name: 'exportPdf' });
   }
 
+  // Opened from disk, "//server/x.png" and "file:" are network or local paths. Images of the document
+  // go through the host (leaf-local:); anywhere else such a path is dropped.
+  const isDiskUrl = url => /^([\\/]{2}|file:|[a-z]:[\\/])/i.test(url.replace(/[\t\n\r]/g, '').trim());
+  const hasDiskUrl = css => /\\/.test(css) || /(image-set|image|src)\(/i.test(css.replace(/url\([^)]*\)/gi, '')) ||
+    [...css.matchAll(/url\(\s*["']?([^)]*)/gi)].some(m => isDiskUrl(m[1]));
+  const LINK_ATTRS = ['src', 'href', 'xlink:href', 'background', 'poster', 'data'];
+  const CSS_ATTRS = ['fill', 'stroke', 'filter', 'mask', 'clip-path', 'cursor', 'marker', 'marker-start', 'marker-mid', 'marker-end'];
+
+  function dropDiskUrls(root) {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.tagName !== 'A') {
+        for (const name of LINK_ATTRS) if (el.hasAttribute(name) && isDiskUrl(el.getAttribute(name))) el.removeAttribute(name);
+      }
+      for (const name of CSS_ATTRS) if (el.hasAttribute(name) && hasDiskUrl(el.getAttribute(name))) el.removeAttribute(name);
+      if (el.style) for (const name of [...el.style]) if (hasDiskUrl(el.style.getPropertyValue(name))) el.style.removeProperty(name);
+    }
+  }
+
   async function exportHtml() {
     if (!state.hasDoc) return;
     await flushRender();
@@ -1438,6 +1458,7 @@
       img.setAttribute('src', 'leaf-local:' + img.getAttribute('data-lf-src'));
       img.removeAttribute('data-lf-src');
     });
+    dropDiskUrls(clone);
     clone.querySelectorAll('[data-lf-id]').forEach(e => {
       e.setAttribute('id', e.getAttribute('data-lf-id'));
       e.removeAttribute('data-lf-id');
@@ -1614,7 +1635,7 @@
         break;
       case 'toast': toast(msg.text, { error: msg.error }); break;
       case 'exported':
-        toast(`Exported to ${msg.name}`, { action: { label: 'Open', run: () => post({ type: 'cmd', name: 'openExport', path: msg.path }) } });
+        toast(`Exported to ${msg.name}` + (msg.note ? ' ' + msg.note : ''), { action: { label: 'Open', run: () => post({ type: 'cmd', name: 'openExport', path: msg.path }) } });
         break;
       case 'insert':
         if (state.editor && state.mode !== 'read') state.editor.insert(msg.text);

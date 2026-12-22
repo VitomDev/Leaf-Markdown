@@ -359,11 +359,15 @@ Test("HTML export forbids scripts and drops network image paths", () =>
     Check(HtmlExport.Build("t", "<img src=\"leaf-local:a.png\">", null).Contains("src=\"a.png\""), "untitled documents keep relative references");
 });
 
-Test("HTML export allows images from disk when one is too big to embed", () => InTempDir(dir =>
+Test("HTML export leaves out and names images too big to embed", () => InTempDir(dir =>
 {
-    using (var fs = new FileStream(Path.Combine(dir, "big.png"), FileMode.Create)) fs.SetLength(21L * 1024 * 1024);
-    string html = HtmlExport.Build("t", "<img src=\"leaf-local:big.png\">", Path.Combine(dir, "doc.md"));
-    Check(html.Contains("img-src 'self' data:") && html.Contains("src=\"big.png\""), "linked");
+    using (var fs = new FileStream(Path.Combine(dir, "big.png"), FileMode.Create)) fs.SetLength(HtmlExport.MaxEmbeddedImage + 1);
+    File.WriteAllBytes(Path.Combine(dir, "small.png"), [1]);
+    var leftOut = new List<string>();
+    string html = HtmlExport.Build("t", "<img src=\"leaf-local:big.png\" alt=\"b\"><img src=\"leaf-local:./big.png\"><img src=\"leaf-local:small.png\">", Path.Combine(dir, "doc.md"), leftOut);
+    Equal("big.png", string.Join(",", leftOut), "named once");
+    Check(html.Contains("img-src data: https: http:;") && !html.Contains("'self'"), "no images from disk");
+    Check(html.Contains("<img src=\"\" alt=\"b\">") && !html.Contains("big.png") && html.Contains("data:image/png"), "left out");
 }));
 
 // ---------- Messages to the page ----------

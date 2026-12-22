@@ -1250,16 +1250,19 @@ internal sealed class MainForm : Form
         string? target = AskSavePath(".html", "Web page (*.html)|*.html");
         if (target == null) return;
         bool ok = true;
-        try { File.WriteAllText(target, HtmlExport.Build(title, body, _path), new UTF8Encoding(false)); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ok = false; }
-        ExportDone(target, ok);
+        var leftOut = new List<string>();
+        try { File.WriteAllText(target, HtmlExport.Build(title, body, _path, leftOut), new UTF8Encoding(false)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OutOfMemoryException) { ok = false; }
+        ExportDone(target, ok, leftOut);
     }
 
-    private void ExportDone(string target, bool ok)
+    private void ExportDone(string target, bool ok, List<string>? leftOut = null)
     {
         if (!ok) { Toast("Could not export to " + Path.GetFileName(target) + ".", error: true); return; }
         _lastExport = target;
-        Post(new JsonMessage("exported").Str("path", target).Str("name", Path.GetFileName(target)));
+        string? note = leftOut is { Count: > 0 }
+            ? $"without {string.Join(", ", leftOut)} (over {HtmlExport.MaxEmbeddedImage / (1024 * 1024)} MB)" : null;
+        Post(new JsonMessage("exported").Str("path", target).Str("name", Path.GetFileName(target)).Str("note", note));
     }
 }
 

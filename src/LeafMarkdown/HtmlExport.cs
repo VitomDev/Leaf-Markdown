@@ -8,22 +8,22 @@ namespace LeafMarkdown;
 // the reader's system), highlighted code, and local images embedded so the file works anywhere.
 internal static partial class HtmlExport
 {
-    private const long MaxEmbeddedImage = 20L * 1024 * 1024;
+    public const long MaxEmbeddedImage = 50L * 1024 * 1024;
 
     // The body is already sanitized; this makes the browser refuse scripts and plug-ins even if
-    // something slipped through. Images from disk ('self') are allowed only when the document has one
-    // too big to embed, because for a local page that also covers other computers' shared folders.
-    private static string Csp(bool localImages) =>
+    // something slipped through. Images from disk are never allowed: for a local page that would also
+    // cover other computers' shared folders.
+    private const string Csp =
         "default-src 'none'; script-src 'none'; object-src 'none'; style-src 'unsafe-inline'; " +
-        "img-src " + (localImages ? "'self' " : "") + "data: https: http:; base-uri 'none'; form-action 'none'";
+        "img-src data: https: http:; base-uri 'none'; form-action 'none'";
 
     // The page marks local images as src="leaf-local:<reference as written in the Markdown>".
     [GeneratedRegex("src=\"leaf-local:([^\"]*)\"")]
     private static partial Regex LocalImage();
 
-    public static string Build(string title, string bodyHtml, string? documentPath)
+    // leftOut gets the name of every image too big to embed: the page has only its description.
+    public static string Build(string title, string bodyHtml, string? documentPath, ICollection<string>? leftOut = null)
     {
-        bool localImages = false;
         string body = LocalImage().Replace(bodyHtml, m =>
         {
             string reference = LocalFiles.Clean(WebUtility.HtmlDecode(m.Groups[1].Value));
@@ -33,8 +33,13 @@ internal static partial class HtmlExport
             string? mime = documentPath == null ? null : LocalFiles.ImageMimeType(file);
             try
             {
-                if (mime != null && new FileInfo(file).Length > MaxEmbeddedImage) localImages = true;
-                else if (mime != null)
+                if (mime != null && new FileInfo(file).Length > MaxEmbeddedImage)
+                {
+                    string name = Path.GetFileName(file);
+                    if (leftOut != null && !leftOut.Contains(name)) leftOut.Add(name);
+                    return "src=\"\"";
+                }
+                if (mime != null)
                     return "src=\"data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(file)) + "\"";
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -43,7 +48,7 @@ internal static partial class HtmlExport
 
         var sb = new StringBuilder(body.Length + 40_000);
         sb.Append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-          .Append("<meta http-equiv=\"Content-Security-Policy\" content=\"").Append(Csp(localImages)).Append("\">\n")
+          .Append("<meta http-equiv=\"Content-Security-Policy\" content=\"").Append(Csp).Append("\">\n")
           .Append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
           .Append("<meta name=\"color-scheme\" content=\"light dark\">\n")
           .Append("<meta name=\"generator\" content=\"Leaf Markdown\">\n")
