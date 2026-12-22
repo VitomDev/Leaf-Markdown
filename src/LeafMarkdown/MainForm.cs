@@ -426,8 +426,8 @@ internal sealed class MainForm : Form
         else if (_hasDocument)
         {
             // The page restarted (its process crashed): put back what was on screen, edits included.
-            SendDocument(_lastText ?? _diskText ?? "", reset: false);
-            if (_dirty) Post(new JsonMessage("dirty").Bool("value", true));
+            string text = _lastText ?? _diskText ?? "";
+            SendDocument(text, MarkdownRenderer.Render(text), reset: true);
         }
         else
         {
@@ -530,6 +530,9 @@ internal sealed class MainForm : Form
             return;
         }
 
+        // Nothing below can fail halfway: _path must never point to a file whose text the page isn't
+        // showing, or saving would overwrite it with another document.
+        var rendered = MarkdownRenderer.Render(loaded.Text);
         _path = path;
         _hasDocument = true;
         _format = loaded.Format;
@@ -542,7 +545,7 @@ internal sealed class MainForm : Form
         UpdateTitle();
         AppSettings.AddRecent(path);
         SendRecent();
-        SendDocument(loaded.Text, reset: true);
+        SendDocument(loaded.Text, rendered, reset: true);
         OfferDraft(restoreDraft);
     }
 
@@ -557,17 +560,18 @@ internal sealed class MainForm : Form
         _draftKey = Recovery.NewUntitledKey();
         Unwatch();
         UpdateTitle();
-        SendDocument("", reset: true);
+        SendDocument("", MarkdownRenderer.Render(""), reset: true);
     });
 
-    private void SendDocument(string text, bool reset)
+    private void SendDocument(string text, RenderedText rendered, bool reset)
     {
         Post(new JsonMessage("doc")
             .Str("path", _path)
             .Str("name", _path == null ? "Untitled" : Path.GetFileName(_path))
             .Str("dir", _path == null ? null : Path.GetDirectoryName(_path))
             .Str("text", text)
-            .Str("html", MarkdownRenderer.ToHtml(text))
+            .Str("html", rendered.Html)
+            .Bool("plain", rendered.PlainText)
             .Str("encoding", _format.EncodingName)
             .Str("eol", _format.NewLineName)
             .Bool("reset", reset));
@@ -586,7 +590,8 @@ internal sealed class MainForm : Form
     private void OnTextChanged(string text, long seq)
     {
         _lastText = text;
-        Post(new JsonMessage("render").Str("html", MarkdownRenderer.ToHtml(text)).Num("seq", seq));
+        var rendered = MarkdownRenderer.Render(text);
+        Post(new JsonMessage("render").Str("html", rendered.Html).Bool("plain", rendered.PlainText).Num("seq", seq));
     }
 
     private void ReloadFromDisk(bool ask)
@@ -610,13 +615,14 @@ internal sealed class MainForm : Form
         try
         {
             var loaded = DocumentFile.Read(_path);
+            var rendered = MarkdownRenderer.Render(loaded.Text);
             _format = loaded.Format;
             _diskText = Normalize(loaded.Text);
             _lastText = null;
             _dirty = false;
             DropDraft();
             UpdateTitle();
-            SendDocument(loaded.Text, reset: false);
+            SendDocument(loaded.Text, rendered, reset: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -719,7 +725,7 @@ internal sealed class MainForm : Form
             _draftKey = key;
             Unwatch();
             UpdateTitle();
-            SendDocument("", reset: true);
+            SendDocument("", MarkdownRenderer.Render(""), reset: true);
             OfferDraft(restore: true);
         });
     }
@@ -918,10 +924,11 @@ internal sealed class MainForm : Form
             Post(new JsonMessage("conflict"));
             return;
         }
+        var rendered = MarkdownRenderer.Render(loaded.Text);
         _diskText = text;
         _lastText = null;
         _format = loaded.Format;
-        SendDocument(loaded.Text, reset: false);
+        SendDocument(loaded.Text, rendered, reset: false);
     }
 
     // ---- Folder tree -------------------------------------------------------------------------

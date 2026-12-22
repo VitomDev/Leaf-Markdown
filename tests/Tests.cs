@@ -182,6 +182,18 @@ Test("ToHtml hides YAML front matter", () =>
     Check(!html.Contains("secret"), html);
 });
 
+Test("Render shows the source of a document Markdig can't handle", () =>
+{
+    var ok = MarkdownRenderer.Render("# Hi");
+    Check(!ok.PlainText && ok.Html.Contains("<h1"), ok.Html);
+    foreach (string bad in new[] { new string('>', 200) + " <b>x</b> & y", string.Concat(Enumerable.Repeat("- ", 200)) + "<b>x</b>" })
+    {
+        var plain = MarkdownRenderer.Render(bad);
+        Check(plain.PlainText, "plain text");
+        Check(plain.Html.StartsWith("<pre data-line=\"0\">") && plain.Html.Contains("&lt;b&gt;x&lt;/b&gt;") && !plain.Html.Contains("<b>"), "escaped");
+    }
+});
+
 // ---------- Tables ----------
 
 Test("Format aligns a table and keeps the column alignment", () =>

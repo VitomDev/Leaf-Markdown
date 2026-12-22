@@ -44,6 +44,7 @@
     renderPending: false,
     renderWaiters: [],
     previewStale: false,
+    plain: false,           // the preview shows the source: the document couldn't be rendered
     scrollLeader: 'editor',
     anchors: null,
     recent: [],
@@ -204,6 +205,11 @@
     scheduleOutline();
   }
 
+  function notePlain(plain) {
+    if (plain && !state.plain) toast("This document is nested too deeply to be shown formatted, so you're seeing its source.", { error: true });
+    state.plain = plain;
+  }
+
   function copyLines(target, source) {
     if (target.nodeType !== 1) return;
     if (source.hasAttribute('data-line')) target.setAttribute('data-line', source.getAttribute('data-line'));
@@ -257,8 +263,14 @@
     state.dirty = true; // force the update below to post the clean state
     updateDirty();
     renderPreview(msg.html, msg.reset);
+    if (msg.reset) state.plain = false;
+    notePlain(msg.plain);
     state.shownSeq = state.renderSeq;
     state.previewStale = false;
+    state.renderPending = false;
+    clearTimeout(state.renderTimer);
+    // A render of the previous text may never be answered: don't leave a print or an export waiting.
+    state.renderWaiters.splice(0).forEach(w => w.resolve());
     updateWords();
 
     if (msg.reset) {
@@ -536,6 +548,7 @@
     if (msg.seq < state.shownSeq) return;
     state.shownSeq = msg.seq;
     renderPreview(msg.html, false);
+    notePlain(msg.plain);
     if (state.mode === 'split' && settings.sync && state.scrollLeader === 'editor' && state.editor)
       syncPreviewTo(state.editor.topLine());
     const waiters = state.renderWaiters.filter(w => w.seq <= msg.seq);
