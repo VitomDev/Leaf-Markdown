@@ -40,7 +40,7 @@ It opens `.md` files beautifully rendered, like a PDF reader for Markdown, and l
 - Recent files on the start screen and in the taskbar jump list
 - **Export** to PDF or to a standalone HTML file with the images embedded, or print
 
-**Safe with untrusted files**: embedded HTML is sanitized and scripts never run. Images on your PC are shown from disk, and images a document links from the web are loaded from there.
+**Safe with untrusted files**: embedded HTML is sanitized and scripts never run. For the same reason MathML (`<math>`) is not shown and image maps are not clickable. Images on your PC are shown from disk, and images a document links from the web are loaded from there.
 
 <p align="center"><img src="assets/screenshots/screenshot-2.png" width="640" alt="Leaf Markdown in split mode with the outline"></p>
 
